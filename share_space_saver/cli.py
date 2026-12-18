@@ -1,0 +1,485 @@
+"""Share Space Saver - command-line mode (for scheduled tasks).
+
+Examples
+  ShareSpaceSaverCLI scan    \\\\fs01\\Scans
+  ShareSpaceSaverCLI dupes   \\\\fs01\\Photos --types pictures              (duplicate report, changes nothing)
+  ShareSpaceSaverCLI run     \\\\fs01\\Scans --mode lossless                 (dry run: measures only)
+  ShareSpaceSaverCLI run     \\\\fs01\\Scans --types all --dedupe content --quarantine E:\\Quarantine --mode lossless --apply
+  ShareSpaceSaverCLI restore "E:\\Quarantine\\Share Space Saver 20261216_220000\\manifest.csv"
+  ShareSpaceSaverCLI update  [--check]                                     (newer version on GitHub? install it)
+
+--types: pdf (default), pictures (JPEG, TIFF, PNG, HEIC, BMP, GIF, WebP, camera RAW), office (Word and
+Excel: .docx .docm .doc .rtf .xlsx .xlsm .xls .xlsb .csv and templates), a list such as pdf,office, or all.
+Pictures are shrunk only as JPEG, TIFF and PNG; the others, and Word/Excel files, are only checked for duplicates.
+--max-px N: also scale down JPEG/TIFF/PNG pictures whose long side is over N pixels (e.g. 3840),
+keeping the aspect ratio, format and metadata. Off unless given. Changes the pixels.
+
+Order of a run: duplicates are removed first (only Exact, or Exact + Same content -
+look-alikes always need a person in the GUI), then the remaining files are shrunk.
+
+Exit codes: 0 = finished, no errors; 1 = finished, some files had errors;
+            2 = bad arguments; 3 = folder not found; 4 = stopped (Ctrl+C).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+
+import dupes
+import engine
+import pictures
+import updater
+from engine import human
+from version import VERSION
+
+PROG = "ShareSpaceSaverCLI"
+DONE_STATUSES = {"Saved", "No change", "Skipped"}  # remembered in the state file; errors are retried
+
+
+class Log:
+    def __init__(self, path: str):
+        self.f = open(path, "a", encoding="utf-8")
+
+    def __call__(self, msg: str):
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            print(line.encode("ascii", "replace").decode(), flush=True)
+        self.f.write(line + "\n")
+        self.f.flush()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog=PROG, description="Find duplicate PDFs, pictures and Word/Excel files, and shrink PDFs and pictures without "
+                                "changing their content, metadata or Date modified. Nothing is changed unless you "
+                                "pass --apply.",
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 2)[2])
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{scan,dupes,run,restore}")
+
+    def common(sp):
+        sp.add_argument("folder", help="folder or \\\\server\\share path to process")
+        sp.add_argument("--no-recurse", action="store_true", help="don't include subfolders")
+        sp.add_argument("--types", type=parse_types, default=("pdf",), metavar="pdf|pictures|office|all",
+                        help="which files: pdf (default), pictures, office (Word/Excel), a list like pdf,office, or all")
+        sp.add_argument("--min-mb", type=float, default=1.0, help="ignore files smaller than this (default 1)")
+        sp.add_argument("--max-px", type=int, default=0, metavar="N",
+                        help="pictures: scale down any whose long side is over N pixels, keeping the aspect ratio "
+                             "(e.g. 3840 = 4K). Off by default")
+        sp.add_argument("--report", help="CSV report path (default: reports folder next to the exe)")
+        sp.add_argument("--log", help="log file path (default: alongside the report)")
+
+    s = sub.add_parser("scan", help="analyse files and write a CSV report; changes nothing")
+    common(s)
+
+    d = sub.add_parser("dupes", help="find duplicate files and write a CSV report; changes nothing")
+    common(d)
+    d.add_argument("--no-visual", action="store_true", help="skip the (slower) compare-how-pages-look check")
+    d.add_argument("--keep", choices=list(dupes.KEEP_RULES)[:4], default="oldest",
+                   help="which copy to suggest keeping (default oldest)")
+    d.add_argument("--exclude", action="append", default=[], help="folder to skip (repeatable)")
+
+    u = sub.add_parser("update", help="check GitHub for a newer version and install it next to this exe")
+    u.add_argument("--check", action="store_true", help="only report whether a newer version exists (exit 10 if so)")
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+
+    rs = sub.add_parser("restore", help="put quarantined duplicates back, using a manifest.csv")
+    rs.add_argument("manifest", help="path to a quarantine run's manifest.csv")
+    rs.add_argument("--log", help="log file path")
+
+    r = sub.add_parser("run", help="remove duplicates and/or shrink files (dry run unless --apply)")
+    common(r)
+    r.add_argument("--mode", choices=["lossless", "visual", "auto"], default="lossless",
+                   help="lossless (default), visual (visually lossless), or auto (each file's suggested mode)")
+    r.add_argument("--apply", action="store_true", help="actually replace files (default is a dry run)")
+    r.add_argument("--backup", help="copy originals here before replacing them (keeps folder structure)")
+    r.add_argument("--files", choices=["suggested", "all"], default="suggested",
+                   help="suggested = only High/Medium potential (default); all = every readable file")
+    r.add_argument("--min-saving", type=float, default=5.0, help="only replace if saving is at least this %% (default 5)")
+    r.add_argument("--target-dpi", type=int, default=300, help="visual mode: downsample to this DPI (default 300)")
+    r.add_argument("--above-dpi", type=int, default=450, help="visual mode: only images above this DPI (default 450)")
+    r.add_argument("--quality", type=int, default=85,
+                   help="visual mode: JPEG quality for PDF images and photos (default 85; photos are only re-saved "
+                        "if they were saved at least 5 higher)")
+    r.add_argument("--no-gray", action="store_true", help="visual mode: don't convert near-grey colour scans to grey")
+    r.add_argument("--skip-pdfa", action="store_true", help="leave PDF/A files alone")
+    r.add_argument("--max-minutes", type=float, help="don't start new files after this many minutes")
+    r.add_argument("--max-files", type=int, help="stop after processing this many files")
+    r.add_argument("--state", help="state file used to skip files already handled (default: reports folder)")
+    r.add_argument("--no-state", action="store_true", help="don't read or write the state file")
+    r.add_argument("--no-shrink", action="store_true", help="only handle duplicates, don't shrink anything")
+    r.add_argument("--dedupe", choices=["off", "exact", "content"], default="off",
+                   help="remove duplicates first: exact = byte-identical only; content = also identical pages "
+                        "with different metadata (default off)")
+    r.add_argument("--dedupe-action", choices=["quarantine", "quarantine-shortcut", "delete"], default="quarantine",
+                   help="what to do with duplicates (default quarantine)")
+    r.add_argument("--quarantine", help="quarantine folder (required unless --dedupe-action delete)")
+    r.add_argument("--keep", choices=list(dupes.KEEP_RULES)[:4], default="oldest",
+                   help="which copy of each duplicate group to keep (default oldest; signed copies always win)")
+    r.add_argument("--exclude", action="append", default=[], help="folder to skip (repeatable)")
+    return p
+
+
+# ------------------------------------------------------------------ state file (JSON lines, last entry wins)
+
+def default_state_path(folder: str) -> str:
+    h = hashlib.sha1(os.path.normcase(os.path.abspath(folder)).encode()).hexdigest()[:10]
+    return os.path.join(engine.reports_dir(), f"state_{h}.jsonl")
+
+
+def load_state(path: str) -> dict:
+    state = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    state[os.path.normcase(e["path"])] = e
+                except Exception:
+                    continue
+    return state
+
+
+def already_done(state: dict, path: str, mode: str) -> bool:
+    e = state.get(os.path.normcase(path))
+    if not e:
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if e.get("size") != st.st_size or e.get("mtime_ns") != st.st_mtime_ns:
+        return False  # file changed since we handled it
+    # a visual pass also covers lossless; a lossless pass does not cover visual
+    return e.get("mode") == mode or e.get("mode") == "visual" or e.get("status") == "Skipped"
+
+
+def record_state(path_state: str, path: str, mode: str, status: str):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    with open(path_state, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"path": path, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": mode,
+                            "status": status, "when": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+
+
+# ------------------------------------------------------------------ commands
+
+TYPE_WORD = {"pdf": "PDFs", "pictures": "pictures", "office": "Word/Excel files"}
+
+
+def parse_types(s: str) -> tuple:
+    parts = [p.strip().lower() for p in s.split(",") if p.strip()]
+    if "all" in parts:
+        return engine.TYPES
+    bad = [p for p in parts if p not in engine.TYPES]
+    if bad or not parts:
+        raise argparse.ArgumentTypeError(f"unknown type {', '.join(bad) or s!r}: use pdf, pictures, office or all")
+    return tuple(t for t in engine.TYPES if t in parts)
+
+
+def analyse_any(path: str, max_px: int = 0) -> engine.Analysis:
+    return engine.analyse(path) if path.lower().endswith(".pdf") else pictures.analyse_image(path, max_px=max_px)
+
+
+def collect(args, log) -> list[str]:
+    log(f"Finding {' and '.join(TYPE_WORD[t] for t in args.types)} in {args.folder} (min {args.min_mb:g} MB"
+        f"{', no subfolders' if args.no_recurse else ''})")
+    exclude = list(getattr(args, "exclude", []) or []) + [getattr(args, "backup", None), getattr(args, "quarantine", None)]
+    files = list(engine.find_files(args.folder, not args.no_recurse, int(args.min_mb * 1048576), exclude=exclude,
+                                   types=args.types))
+
+    def size(p):
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+    files.sort(key=size, reverse=True)  # biggest first, so a time limit still gets the big wins
+    log(f"Found {len(files)} file(s), {human(sum(map(size, files)))}")
+    return files
+
+
+def cmd_scan(args, log, report) -> int:
+    rows = []
+    files = [p for p in collect(args, log) if p.lower().endswith(".pdf") or pictures.can_shrink(p)]
+    for i, p in enumerate(files, 1):
+        a = analyse_any(p, getattr(args, "max_px", 0) or 0)
+        log(f"({i}/{len(files)}) {p}  {human(a.size)}  {a.type_label} {a.describe}  {a.potential:6} {a.suggestion}"
+            f"{'  [' + a.flags + ']' if a.flags else ''}")
+        rows.append({"path": a.path, "type": a.type_label, "pages": a.pages, "flags": a.flags,
+                     "suggestion": a.suggestion, "status": "Scanned", "original_bytes": a.size,
+                     "detail": a.error or a.describe})
+    engine.write_report(report, rows)
+    log(f"Scan complete: {len(rows)} file(s). Report: {report}")
+    return 0
+
+
+def _groups(files, visual, keep, log):
+    def prog(label, i, n, path):
+        if n and (i == n or i % 50 == 0):
+            log(f"  {label}: {i}/{n}")
+    fps = dupes.fingerprint_all(files, visual, progress=prog)
+    groups = dupes.find_groups(fps, visual, progress=prog)
+    dupes.annotate_permissions(groups)
+    for g in groups:
+        g.keeper = dupes.choose_keeper(g, keep)
+    return groups
+
+
+def cmd_dupes(args, log, report) -> int:
+    files = collect(args, log)
+    groups = _groups(files, not args.no_visual, args.keep, log)
+    rows, reclaim = [], 0
+    with open(report, "w", newline="", encoding="utf-8-sig") as f:
+        import csv
+        w = csv.writer(f)
+        w.writerow(["group", "group_match", "suggestion", "match", "confidence", "path", "size", "date_modified",
+                    "permissions_differ", "signed", "reason"])
+        for g in groups:
+            rel = g.relations()
+            log(f"Group {g.gid}: {len(g.members)} copies, {dupes.TIER_LABEL[g.tier]} {g.confidence}%"
+                f"{'  [permissions differ]' if g.acl_differs else ''}")
+            for m in sorted(g.members, key=lambda m: m.path != g.keeper):
+                tier, conf, reason = rel.get(m.path, ("", 0, ""))
+                keep = m.path == g.keeper
+                sugg = "keep" if keep else ("remove" if tier in dupes.AUTO_TIERS else "review")
+                if not keep and tier in dupes.AUTO_TIERS:
+                    reclaim += m.size
+                log(f"   {sugg:6} {m.path}  {'' if keep else f'{dupes.TIER_LABEL.get(tier, tier)} {conf}%'}")
+                w.writerow([g.gid, dupes.TIER_LABEL[g.tier], sugg, "" if keep else dupes.TIER_LABEL.get(tier, tier),
+                            "" if keep else conf, m.path, m.size,
+                            time.strftime("%Y-%m-%d %H:%M", time.localtime(m.mtime_ns / 1e9)),
+                            "yes" if g.acl_differs else "", "yes" if m.signed else "", "" if keep else reason])
+    log(f"Found {len(groups)} duplicate group(s). Exact + same-content copies could free {human(reclaim)}. "
+        f"Report: {report}")
+    return 0
+
+
+def cmd_restore(args, log) -> int:
+    if not os.path.isfile(args.manifest):
+        log(f"ERROR: manifest not found: {args.manifest}")
+        return 3
+    restored, skipped, msgs = dupes.restore(args.manifest)
+    for m in msgs:
+        log(f"  {m}")
+    log(f"Restored {restored} file(s); {skipped} not restored.")
+    return 1 if skipped else 0
+
+
+def dedupe_phase(args, files, log) -> tuple:
+    """Remove duplicates first. Returns (set of removed paths, error count, bytes freed)."""
+    tiers = ("exact",) if args.dedupe == "exact" else ("exact", "content")
+    log(f"Duplicates: looking for {' + '.join(dupes.TIER_LABEL[t] for t in tiers)} copies "
+        f"(keep {args.keep}; action {args.dedupe_action})")
+    groups = _groups(files, False, args.keep, log)
+    jobs = []
+    for g in groups:
+        k = g.member(g.keeper)
+        for path, (tier, conf, reason) in g.relations().items():
+            if path != g.keeper and tier in tiers:
+                m = g.member(path)
+                jobs.append(dupes.RemovalJob(path, g.keeper, tier, conf, m.size, m.mtime_ns, k.mtime_ns))
+    if not jobs:
+        log("Duplicates: none found")
+        return set(), 0, 0
+    action = {"quarantine-shortcut": "quarantine_link"}.get(args.dedupe_action, args.dedupe_action)
+    results, manifest = dupes.remove_duplicates(jobs, action, args.quarantine or "", args.folder, not args.apply)
+    errors = freed = 0
+    removed = set()
+    for r in results:
+        log(f"  {r.status:12} {r.path}  {r.detail}")
+        if r.status in ("Quarantined", "Deleted", "Would remove"):
+            removed.add(os.path.normcase(r.path))
+            freed += r.size
+        if r.status == "Error":
+            errors += 1
+    log(f"Duplicates: {len(removed)} {'would be ' if not args.apply else ''}removed, {human(freed)}"
+        f"{'; manifest: ' + manifest if manifest else ''}")
+    return removed, errors, freed
+
+
+def cmd_run(args, log, report) -> int:
+    if args.backup and not os.path.isdir(args.backup):
+        log(f"ERROR: backup folder not found: {args.backup}")
+        return 2
+    if args.dedupe != "off" and args.dedupe_action != "delete":
+        if not args.quarantine:
+            log("ERROR: --quarantine <folder> is required with --dedupe (or use --dedupe-action delete)")
+            return 2
+        os.makedirs(args.quarantine, exist_ok=True)
+    base = engine.Options(
+        target_dpi=args.target_dpi, downsample_above=max(args.above_dpi / args.target_dpi, 1.0),
+        jpeg_quality=args.quality, gray_detect=not args.no_gray, min_saving_pct=args.min_saving,
+        dry_run=not args.apply, backup_dir=args.backup or "", scan_root=args.folder, skip_pdfa=args.skip_pdfa,
+        pic_max_px=max(getattr(args, "max_px", 0) or 0, 0))
+    state_path = None if args.no_state else (args.state or default_state_path(args.folder))
+    state = load_state(state_path) if state_path else {}
+
+    log(f"Mode: {args.mode}  {'APPLY (files will be replaced)' if args.apply else 'DRY RUN (no files changed)'}"
+        f"  files: {args.files}  min saving: {args.min_saving:g}%"
+        f"{'  backup: ' + args.backup if args.backup else ''}")
+    if state_path:
+        log(f"State file: {state_path} ({len(state)} file(s) remembered)")
+
+    files = collect(args, log)
+    cancel = threading.Event()
+    started = time.monotonic()
+    rows, processed, errors, saved, skipped_state = [], 0, 0, 0, 0
+    stopped = ""
+
+    if args.dedupe != "off":
+        removed, dup_errors, freed = dedupe_phase(args, files, log)
+        errors += dup_errors
+        files = [p for p in files if os.path.normcase(p) not in removed]
+    if args.no_shrink:
+        files = []
+    files = [p for p in files if p.lower().endswith(".pdf") or pictures.can_shrink(p)]  # HEIC, RAW...: dupes only
+
+    cap = getattr(args, "max_px", 0) or 0
+    skey = (lambda m: f"{m}@{cap}px") if cap else (lambda m: m)   # a new cap means files are looked at again
+    for i, p in enumerate(files, 1):
+        if args.max_minutes and (time.monotonic() - started) / 60 >= args.max_minutes:
+            stopped = f"time limit of {args.max_minutes:g} minutes reached"
+            break
+        if args.max_files and processed >= args.max_files:
+            stopped = f"file limit of {args.max_files} reached"
+            break
+        if state_path and args.apply and already_done(state, p, skey(args.mode if args.mode != "auto" else "?")):
+            skipped_state += 1
+            continue
+
+        a = analyse_any(p, getattr(args, "max_px", 0) or 0)
+        mode = args.mode
+        if mode == "auto":
+            mode = "visual" if a.suggestion == "Visually lossless" else "lossless"
+            if state_path and args.apply and already_done(state, p, skey(mode)):
+                skipped_state += 1
+                continue
+        row = {"path": p, "type": a.type_label, "pages": a.pages, "flags": a.flags, "suggestion": a.suggestion,
+               "original_bytes": a.size}
+        if a.skip_reason:
+            row.update(status="Skipped", detail=a.skip_reason)
+            log(f"({i}/{len(files)}) {p}  skipped: {a.skip_reason}")
+            if state_path and args.apply and not a.error:
+                record_state(state_path, p, skey(mode), "Skipped")
+            rows.append(row)
+            continue
+        if args.files == "suggested" and a.potential not in ("High", "Medium"):
+            continue
+
+        opts = engine.Options(**{**base.__dict__, "mode": mode})
+        res: list = []
+        t = threading.Thread(target=lambda: res.append(engine.process_file(p, opts, cancel)), daemon=True)
+        t.start()
+        try:
+            while t.is_alive():
+                t.join(0.5)
+        except KeyboardInterrupt:
+            log("Ctrl+C - finishing the current file safely, then stopping…")
+            cancel.set()
+            while t.is_alive():
+                try:
+                    t.join(0.5)
+                except KeyboardInterrupt:
+                    pass
+        r: engine.Result = res[0]
+        processed += 1
+        if r.status == "Error":
+            errors += 1
+        if r.status in ("Saved", "Dry run"):
+            saved += r.saved
+        log(f"({i}/{len(files)}) {p}  [{mode}]  {human(r.original)} -> {human(r.new or r.original)}  "
+            f"{r.status}{f' {r.saved_pct:.0f}%' if r.saved > 0 else ''}  {r.detail}")
+        row.update(status=r.status, new_bytes=r.new or "", saved_bytes=r.saved, saved_pct=f"{r.saved_pct:.1f}",
+                   detail=r.detail, finished=r.finished)
+        rows.append(row)
+        if state_path and args.apply and r.status in DONE_STATUSES:
+            record_state(state_path, p, skey(mode), r.status)
+        if cancel.is_set():
+            stopped = "stopped by Ctrl+C"
+            break
+
+    engine.write_report(report, rows)
+    mins = (time.monotonic() - started) / 60
+    verb = "Space saved" if args.apply else "Could be saved (dry run)"
+    log(f"Done in {mins:.1f} min: {processed} file(s) processed, {errors} error(s), "
+        f"{skipped_state} skipped as already done. {verb}: {human(saved)}")
+    if stopped:
+        log(f"Stopped early: {stopped}. Run again to continue.")
+    log(f"Report: {report}")
+    if cancel.is_set():
+        return 4
+    return 1 if errors else 0
+
+
+def cmd_update(args) -> int:
+    """0 = up to date (or updated), 10 = --check found a newer version, 1 = couldn't update."""
+    updater.cleanup_old()
+    info = updater.check()
+    if info is None:
+        print(f"{PROG} {VERSION} is the latest version (or GitHub couldn't be reached).")
+        return 0
+    print(f"Version {info['version']} is available (you have {VERSION}): {info['url']}")
+    if info["notes"]:
+        print("\n" + info["notes"] + "\n")
+    if args.check:
+        return 10
+    if not updater.frozen():
+        print("Running from source: update with git pull.")
+        return 1
+    if not updater.can_write_here():
+        print(f"Can't write to {updater.exe_dir()}; download the new version from the page above.")
+        return 1
+
+    def prog(name, i, n, got, size):
+        print(f"\rDownloading {name} ({i}/{n}) {got * 100 // size if size else 0}%   ", end="", flush=True)
+    try:
+        done = updater.apply(info, prog)
+    except Exception as e:  # noqa: BLE001
+        print(f"\nThe update didn't install: {e}. Nothing was changed.")
+        return 1
+    print(f"\nUpdated to {info['version']}: {', '.join(done)}")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return 0 if e.code == 0 else 2
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    if args.cmd == "update":
+        return cmd_update(args)
+    if args.cmd == "restore":
+        log = Log(args.log or os.path.join(engine.reports_dir(), f"share_space_saver_{stamp}_restore.log"))
+        log(f"{PROG} {' '.join(sys.argv[1:]) if argv is None else ' '.join(argv)}")
+        return cmd_restore(args, log)
+    args.folder = os.path.abspath(args.folder.strip('"'))
+    kind = {"scan": "scan", "dupes": "duplicates"}.get(args.cmd) or ("applied" if args.apply else "dryrun")
+    report = args.report or os.path.join(engine.reports_dir(), f"share_space_saver_{stamp}_{kind}.csv")
+    os.makedirs(os.path.dirname(os.path.abspath(report)), exist_ok=True)
+    log = Log(args.log or os.path.splitext(report)[0] + ".log")
+    log(f"{PROG} {' '.join(sys.argv[1:]) if argv is None else ' '.join(argv)}")
+    if not os.path.isdir(args.folder):
+        log(f"ERROR: folder not found or not accessible: {args.folder}")
+        return 3
+    try:
+        if args.cmd == "scan":
+            return cmd_scan(args, log, report)
+        if args.cmd == "dupes":
+            return cmd_dupes(args, log, report)
+        return cmd_run(args, log, report)
+    except KeyboardInterrupt:
+        log("Stopped by Ctrl+C.")
+        return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

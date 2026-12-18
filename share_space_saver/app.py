@@ -1,0 +1,1618 @@
+"""Share Space Saver - GUI (PDFs, pictures, and Word/Excel duplicates).
+
+Three steps:  1 Scan  ->  2 Review  ->  3 Run (then Results)
+Scans and runs happen in a background process (see worker.py) so the window and
+the animation never freeze. Duplicates are always handled before shrinking.
+"""
+from __future__ import annotations
+
+import json
+import multiprocessing
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from tkinter import filedialog, messagebox, ttk
+
+import anim
+import dupes
+import engine
+import ui
+import worker
+from engine import human
+
+import office
+import pictures
+import updater
+
+APP = "Share Space Saver"
+from version import VERSION
+ACCENT = "#005FB8"
+MUTED = "#6B6B6B"
+
+DEFAULTS = dict(folder="", recurse=True, min_mb="0", do_pdf=True, do_pics=True, do_office=True, pic_cap=False, pic_max_px="3840",
+                do_dupes=True, do_shrink=True, visual=True,
+                keep_rule="oldest", keep_folder="", dup_action="quarantine", quarantine="",
+                mode="lossless", target_dpi="300", over_dpi="450", quality="85", gray=True,
+                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="")
+
+FILTERS = {"All matches": None, "Sure matches (Exact, Same content)": ("exact", "content"),
+           "Looks the same": ("visual",), "Possible": ("possible",)}
+
+
+def settings_file() -> str:
+    for base in (engine.app_dir(), engine.reports_dir()):
+        p = os.path.join(base, "settings.json")
+        try:
+            with open(p, "a", encoding="utf-8"):
+                pass
+            return p
+        except OSError:
+            continue
+    return os.path.join(engine.reports_dir(), "settings.json")
+
+
+def open_path(p):
+    try:
+        os.startfile(p)
+    except OSError as e:
+        messagebox.showerror(APP, str(e))
+
+
+def reveal(p):
+    subprocess.Popen(["explorer", "/select,", p])
+
+
+def fmt_time(ns: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ns / 1e9)) if ns else ""
+
+
+# =========================================================================== small widgets
+
+class Card(ui.Card):
+    pass
+
+
+class Stat(ui.Card):
+    """A summary tile: small caption, big number, detail line."""
+
+    def __init__(self, master, caption):
+        super().__init__(master, padding=(16, 10))
+        ttk.Label(self, text=caption, foreground=MUTED).pack(anchor="w")
+        self.big = ttk.Label(self, text="-", font=("Segoe UI Semibold", 20))
+        self.big.pack(anchor="w")
+        self.small = ui.WrapLabel(self, text="", foreground=MUTED)
+        self.small.pack(fill="x")
+
+    def set(self, big, small=""):
+        self.big.config(text=big)
+        self.small.config(text=small)
+
+
+class UpdateDialog(tk.Toplevel):
+    """'Version X is available': what's new, then Update and restart / Later / Skip this version."""
+
+    def __init__(self, app, info):
+        super().__init__(app)
+        self.app, self.info = app, info
+        self.title(f"{APP} - update available")
+        self.transient(app)
+        self.resizable(False, False)
+        box = ttk.Frame(self, padding=app.px(18))
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text=f"Version {info['version']} is available", font=("Segoe UI Semibold", 14)).pack(anchor="w")
+        ttk.Label(box, text=f"You have version {VERSION}.", foreground=MUTED).pack(anchor="w", pady=(2, 10))
+        notes = info["notes"] or "No release notes."
+        txt = tk.Text(box, width=64, height=min(14, max(4, notes.count("\n") + 2)), wrap="word", relief="flat",
+                      font=("Segoe UI", 10), padx=8, pady=6)
+        txt.insert("1.0", notes)
+        txt.config(state="disabled")
+        txt.pack(fill="x")
+        self.msg = ttk.Label(box, text="", foreground=MUTED, wraplength=app.px(520), justify="left")
+        self.msg.pack(anchor="w", pady=(10, 0))
+        bar = ttk.Frame(box)
+        bar.pack(fill="x", pady=(14, 0))
+        self.can_apply = updater.frozen() and updater.can_write_here() and app.__class__ is App
+        if self.can_apply:
+            self.go = ttk.Button(bar, text="Update and restart", style="Accent.TButton", command=self._apply)
+            self.msg.config(text="The new version is downloaded next to this one, checked, and swapped in. "
+                                 "Reports and settings are kept.")
+        else:
+            self.go = ttk.Button(bar, text="Open download page", style="Accent.TButton", command=self._page)
+            self.msg.config(text=("This copy is running from source, so update it with git pull." if not updater.frozen()
+                                  else "This folder can't be written to, so the update can't be installed here. "
+                                       "Download it from the release page instead."))
+        self.go.pack(side="right")
+        self.later = ttk.Button(bar, text="Later", command=self.destroy)
+        self.later.pack(side="right", padx=8)
+        self.skip = ttk.Button(bar, text="Skip this version", command=self._skip)
+        self.skip.pack(side="left")
+        self.update_idletasks()
+        x = app.winfo_rootx() + (app.winfo_width() - self.winfo_width()) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - self.winfo_height()) // 3
+        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self.grab_set()
+        self.focus_set()
+
+    def _page(self):
+        os.startfile(self.info["url"])
+        self.destroy()
+
+    def _skip(self):
+        self.app.v["skip_version"].set(self.info["version"])
+        self.app._save_settings()
+        self.destroy()
+
+    def _apply(self):
+        for b in (self.go, self.later, self.skip):
+            b.config(state="disabled")
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        state = {"p": ("", 0, 0, 0, 0), "done": None, "err": None}
+
+        def work():
+            try:
+                state["done"] = updater.apply(self.info, lambda *p: state.__setitem__("p", p))
+            except Exception as e:  # noqa: BLE001
+                state["err"] = str(e) or type(e).__name__
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+
+        def tick():
+            name, i, n, got, size = state["p"]
+            if name:
+                pct = f" {got * 100 // size}%" if size else ""
+                self.msg.config(text=f"Downloading {name} ({i} of {n}){pct}…")
+            if t.is_alive():
+                self.after(150, tick)
+            elif state["err"]:
+                self.msg.config(text=f"The update didn't install: {state['err']}\nNothing was changed.",
+                                foreground="#C62828")
+                for b in (self.go, self.later, self.skip):
+                    b.config(state="normal")
+                self.protocol("WM_DELETE_WINDOW", self.destroy)
+            else:
+                self.msg.config(text="Updated - restarting…")
+                self.app._save_settings()
+                self.after(400, self._restart)
+        tick()
+
+    def _restart(self):
+        try:
+            updater.restart()
+        except Exception as e:  # noqa: BLE001
+            messagebox.showinfo(APP, f"Updated. Please start {APP} again.\n\n({e})")
+        self.app._closing = True
+        self.app.destroy()
+
+
+# =========================================================================== application
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"{APP} {VERSION}")
+        self._set_icon()
+        self.k = ui.scale_of(self)                      # 1.0 at 100 % Windows scaling
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(self.px(1320), int(sw * 0.92)), min(self.px(840), int(sh * 0.86))
+        self.geometry(f"{w}x{h}+{max((sw - w) // 2, 0)}+{max((sh - h) // 3, 0)}")
+        self.minsize(min(self.px(900), int(sw * 0.9)), min(self.px(600), int(sh * 0.8)))
+        self._settings_path = settings_file()
+        self.s = self._load_settings()
+        self.v = {k: (tk.BooleanVar(value=val) if isinstance(val, bool) else tk.StringVar(value=str(val)))
+                  for k, val in self.s.items()}
+        self._apply_theme(self.s.get("theme", "light"))
+
+        self._mp = multiprocessing.get_context("spawn")
+        self.q = self._mp.Queue()
+        self.cancel = self._mp.Event()
+        self.worker = None
+        self._dead_polls = 0
+        self._closing = False
+        self.activity = ""                 # '', 'scan', 'run', 'restore'
+        self.busy_line = ("", "")
+        self.errors: list[str] = []
+
+        # data
+        self.scan_root = ""
+        self.scanned = False
+        self.found = (0, 0)
+        self.rows: dict[str, dict] = {}    # shrink rows: iid -> {a, sel, r}
+        self.groups: list = []             # DupGroup
+        self.dup_sel: dict[str, bool] = {}
+        self.dup_results: list = []
+        self.manifest = ""
+        self.last_report = ""
+        self._dup_iids: dict[str, tuple] = {}   # tree iid -> ('g', group) or ('m', group, path)
+        self._thumbs: dict[str, object] = {}
+        self._thumb_q: queue.Queue = queue.Queue()
+        self._thumb_pool = ThreadPoolExecutor(max_workers=1)
+        self._sort = ("size", True)
+
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.show("scan")
+        self.after(120, self._poll)
+        updater.cleanup_old()
+        self.after(1500, self._check_updates)
+
+    def px(self, n) -> int:
+        return int(round(n * self.k))
+
+    def _set_icon(self):
+        """Window + taskbar icon. Bundled inside the exe; next to app.py when run from source."""
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        ico = os.path.join(base, "icon.ico")
+        try:
+            if os.path.exists(ico):
+                self.iconbitmap(default=ico)   # default= also applies to dialogs
+            elif getattr(sys, "frozen", False):
+                self.iconbitmap(default=sys.executable)
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ settings / theme
+    def _load_settings(self) -> dict:
+        s = dict(DEFAULTS)
+        try:
+            with open(self._settings_path, encoding="utf-8") as f:
+                for k, v in json.load(f).items():
+                    if k in s and type(v) is type(s[k]):
+                        s[k] = v
+        except Exception:
+            pass
+        return s
+
+    def _save_settings(self):
+        out = {}
+        for k, var in self.v.items():
+            try:
+                out[k] = var.get()
+            except tk.TclError:
+                out[k] = DEFAULTS[k]
+        try:
+            with open(self._settings_path, "w", encoding="utf-8") as f:
+                json.dump(out, f, indent=1)
+        except OSError:
+            pass
+
+    def _apply_theme(self, theme):
+        try:
+            import sv_ttk
+            sv_ttk.set_theme(theme)
+        except Exception:
+            pass
+        ui.install(self, theme)
+        self.configure(bg=ui.colors()["bg"])   # shows briefly in newly uncovered space while dragging
+        st = ttk.Style(self)
+        st.configure("Step.TLabel", font=("Segoe UI", 11))
+        st.configure("StepOn.TLabel", font=("Segoe UI Semibold", 11), foreground=ACCENT if theme == "light" else "#60CDFF")
+        st.configure("Big.Accent.TButton", font=("Segoe UI Semibold", 11), padding=(22, 8))
+        if hasattr(self, "nb"):
+            self.nb.restyle()
+        if hasattr(self, "anim"):
+            self.anim.set_dark(theme == "dark")      # lights out, spotlight on (played out if it's running)
+
+    def _toggle_theme(self):
+        t = "dark" if self.v["theme"].get() == "light" else "light"
+        self.v["theme"].set(t)
+        self._apply_theme(t)
+        self._update_stepper()
+
+    # ------------------------------------------------------------------ layout
+    def _build(self):
+        # Everything lives in one "shell" frame that is sized explicitly. While the window edge is being
+        # dragged, the shell keeps its size and the frame follows the mouse instantly; the content
+        # re-flows once the drag pauses (see _on_root_configure). Re-flowing on every pixel of a drag
+        # is what made the window feel stuck.
+        self.shell = ttk.Frame(self)
+        self.shell.place(x=0, y=0, width=self.winfo_reqwidth(), height=self.winfo_reqheight())
+        self._shell_size = None
+        self._want_size = None
+        self._resize_job = None
+        self._last_apply = 0.0
+        self.bind("<Configure>", self._on_root_configure, add="+")
+        head = ui.FlowFrame(self.shell, padding=(20, 12, 20, 6), gap=0)
+        head.pack(fill="x")
+        title = ttk.Frame(head)
+        ttk.Label(title, text=APP, font=("Segoe UI Semibold", 17)).pack(side="left")
+        head.add(title)
+        self.steps = {}
+        sf = ttk.Frame(head)
+        for i, (key, label) in enumerate((("scan", "1  Scan"), ("review", "2  Review"), ("run", "3  Run"))):
+            if i:
+                ttk.Label(sf, text="›", foreground=MUTED, font=("Segoe UI", 12)).pack(side="left", padx=10)
+            lb = ttk.Label(sf, text=label, style="Step.TLabel", cursor="hand2")
+            lb.pack(side="left")
+            lb.bind("<Button-1>", lambda e, k=key: self._step_click(k))
+            self.steps[key] = lb
+        head.add(sf, space=40)
+        tools = ttk.Frame(head)
+        self.ver_btn = ttk.Label(tools, text=f"v{VERSION}", foreground=MUTED, cursor="hand2")
+        self.ver_btn.pack(side="left", padx=(0, 12))
+        self.ver_btn.bind("<Button-1>", lambda e: self._check_updates(manual=True))
+        ttk.Button(tools, text="Undo a duplicate clean-up…", command=self._restore).pack(side="left", padx=(0, 8))
+        ttk.Button(tools, text="◐", width=3, command=self._toggle_theme).pack(side="left")
+        head.add(tools, right=True)
+        ttk.Separator(self.shell).pack(fill="x")
+
+        self.body = ttk.Frame(self.shell)
+        self.body.pack(fill="both", expand=True)
+        self.body.rowconfigure(0, weight=1)
+        self.body.columnconfigure(0, weight=1)
+        self.pages = {
+            "scan": self._build_scan(self.body),
+            "review": self._build_review(self.body),
+            "run": self._build_run(self.body),
+            "results": self._build_results(self.body),
+            "busy": self._build_busy(self.body),
+        }
+        # pages are shown with place() and hidden with place_forget(): a hidden page is unmapped, so it
+        # costs nothing on resize (grid_remove/grid occasionally left the new page unmapped)
+
+    RESIZE_SETTLE_MS = 110      # re-flow this long after the window stops changing size
+    RESIZE_MAX_STALE_S = 0.5    # ...but at least this often during a long, slow drag
+
+    def _on_root_configure(self, e):
+        if e.widget is not self or e.width < 50 or e.height < 50:
+            return
+        size = (e.width, e.height)
+        if size == self._shell_size:
+            return
+        self._want_size = size
+        if self._resize_job:
+            self.after_cancel(self._resize_job)
+            self._resize_job = None
+        if self._shell_size is None or time.monotonic() - self._last_apply > self.RESIZE_MAX_STALE_S:
+            self._resize_job = self.after_idle(self._apply_size)
+        else:
+            self._resize_job = self.after(self.RESIZE_SETTLE_MS, self._apply_size)
+
+    def _apply_size(self):
+        self._resize_job = None
+        if self._want_size and self._want_size != self._shell_size:
+            self._shell_size = self._want_size
+            self.shell.place_configure(width=self._want_size[0], height=self._want_size[1])
+        self._last_apply = time.monotonic()
+
+    def show(self, name):
+        """Only the visible page is laid out - hidden pages cost nothing when the window resizes."""
+        prev = getattr(self, "current", None)
+        self.current = name
+        for k, p in self.pages.items():
+            if k != name and p.winfo_manager():
+                p.place_forget()
+        self.pages[name].place(in_=self.body, x=0, y=0, relwidth=1.0, relheight=1.0)
+        self._update_stepper()
+
+    def _update_stepper(self):
+        cur = getattr(self, "current", "scan")
+        cur = {"results": "run", "busy": {"scan": "scan", "run": "run"}.get(self.activity, "run")}.get(cur, cur)
+        for k, lb in self.steps.items():
+            enabled = k == "scan" or self.scanned
+            lb.configure(style="StepOn.TLabel" if k == cur else "Step.TLabel",
+                         foreground="" if (enabled or k == cur) else "#A0A0A0")
+            if k == cur:
+                lb.configure(foreground=ACCENT if self.v["theme"].get() == "light" else "#60CDFF")
+
+    def _step_click(self, key):
+        if self.activity:
+            return
+        if key == "scan" or self.scanned:
+            if key == "run":
+                self._prepare_run_page()
+            self.show(key)
+
+    def _centered(self, scroller: ui.ScrollFrame, max_w: int, top: int = 0) -> ttk.Frame:
+        """A content column inside a ScrollFrame: full width when narrow, max_w wide and centred when wide."""
+        inner = ttk.Frame(scroller.inner)
+        inner.pack(fill="x", pady=(self.px(top), self.px(20)))
+        max_w, side = self.px(max_w), self.px(30)
+
+        def fit(e):
+            pad = max(side, (e.width - max_w) // 2)
+            if inner.pack_info().get("padx") != pad:
+                inner.pack_configure(padx=pad)
+        scroller.inner.bind("<Configure>", fit, add="+")
+        return inner
+
+    # ------------------------------------------------------------------ page 1: scan
+    def _build_scan(self, parent):
+        page = ui.ScrollFrame(parent)
+        inner = self._centered(page, 880, top=40)
+
+        ttk.Label(inner, text="Where are the files?", font=("Segoe UI Semibold", 20)).pack(anchor="w")
+        ui.WrapLabel(inner, text="Choose a folder or a \\\\server\\share path. Nothing is changed during a scan.",
+                     foreground=MUTED).pack(fill="x", pady=(2, 14))
+        row = ttk.Frame(inner)
+        row.pack(fill="x")
+        ttk.Entry(row, textvariable=self.v["folder"], font=("Segoe UI", 11), style="Fast.TEntry").pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Browse…", command=lambda: self._pick_dir("folder", "Folder to scan")).pack(
+            side="left", padx=(8, 0))
+        row2 = ui.FlowFrame(inner, gap=6)
+        row2.pack(fill="x", pady=(10, 0))
+        row2.add(ttk.Checkbutton(row2, text="Include subfolders", variable=self.v["recurse"]))
+        mb = ttk.Frame(row2)
+        ttk.Label(mb, text="Skip files smaller than").pack(side="left")
+        ttk.Spinbox(mb, from_=0, to=10000, textvariable=self.v["min_mb"], width=6).pack(side="left", padx=6)
+        ttk.Label(mb, text="MB").pack(side="left")
+        row2.add(mb, space=24)
+        row3 = ui.FlowFrame(inner, gap=6)
+        row3.pack(fill="x", pady=(8, 24))
+        row3.add(ttk.Label(row3, text="File types:"))
+        row3.add(ttk.Checkbutton(row3, text="PDFs", variable=self.v["do_pdf"]), space=4)
+        row3.add(ttk.Checkbutton(row3, text="Pictures (JPEG, TIFF, PNG, HEIC, BMP, GIF, WebP, camera RAW)",
+                                 variable=self.v["do_pics"]), space=14)
+        row3.add(ttk.Checkbutton(row3, text="Word & Excel (duplicates only)", variable=self.v["do_office"]), space=14)
+
+        ttk.Label(inner, text="What should I look for?", font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(0, 8))
+        c1 = Card(inner)
+        c1.pack(fill="x", pady=(0, 10))
+        ttk.Checkbutton(c1, text="Duplicates", variable=self.v["do_dupes"], style="Switch.TCheckbutton").pack(anchor="w")
+        ui.WrapLabel(c1, text="Finds copies of the same document, spreadsheet or picture - even ones saved differently, "
+                              "resized or in another format - and rates how sure it is for each one.",
+                     foreground=MUTED).pack(fill="x", pady=(4, 6))
+        vis = ttk.Frame(c1)
+        vis.pack(fill="x", padx=(4, 0))
+        ttk.Checkbutton(vis, variable=self.v["visual"]).pack(side="left", anchor="n")
+        vl = ui.WrapLabel(vis, text="Also compare how pages and pictures look and what documents say (finds re-scans, "
+                                    "resized and re-saved copies, and Word/Excel copies with different formatting; "
+                                    "slower the first time, then remembered)")
+        vl.pack(side="left", fill="x", expand=True)
+        vl.bind("<Button-1>", lambda e: self.v["visual"].set(not self.v["visual"].get()))
+        c2 = Card(inner)
+        c2.pack(fill="x")
+        ttk.Checkbutton(c2, text="Files that can be shrunk", variable=self.v["do_shrink"],
+                        style="Switch.TCheckbutton").pack(anchor="w")
+        ui.WrapLabel(c2, text="Measures how much each PDF, JPEG, TIFF or PNG could be compressed without changing what "
+                              "it contains. Files keep their format and name.",
+                     foreground=MUTED).pack(fill="x", pady=(4, 6))
+        cap = ui.FlowFrame(c2, gap=4)
+        cap.pack(fill="x", padx=(4, 0))
+        cap.add(ttk.Checkbutton(cap, text="Also scale down pictures larger than", variable=self.v["pic_cap"]))
+        cap.add(ttk.Spinbox(cap, from_=640, to=20000, increment=160, textvariable=self.v["pic_max_px"], width=6))
+        cap.add(ttk.Label(cap, text="pixels on the long side"))
+        ui.WrapLabel(c2, text="Keeps each picture's shape (aspect ratio), metadata and format. 3840 is 4K - plenty for "
+                              "screens and prints up to A3. This does change the pixels, so it is off unless you tick it. "
+                              "Black & white scans are never scaled.",
+                     foreground=MUTED).pack(fill="x", padx=(32, 0), pady=(2, 0))
+
+        bar = ttk.Frame(inner)
+        bar.pack(fill="x", pady=(26, 0))
+        ttk.Button(bar, text="Scan", style="Big.Accent.TButton", command=self._scan).pack(side="right")
+        return page
+
+    def _pick_dir(self, key, title):
+        d = filedialog.askdirectory(title=title, initialdir=self.v[key].get() or None)
+        if d:
+            self.v[key].set(os.path.normpath(d))
+
+    # ------------------------------------------------------------------ page 2: review
+    def _build_review(self, parent):
+        page = ttk.Frame(parent, padding=(20, 14, 20, 14))
+        tiles = ttk.Frame(page)
+        tiles.pack(fill="x")
+        self.t_found = Stat(tiles, "Files found")
+        self.t_dupes = Stat(tiles, "Duplicates")
+        self.t_shrink = Stat(tiles, "Can be shrunk")
+        for i, t in enumerate((self.t_found, self.t_dupes, self.t_shrink)):
+            t.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            tiles.columnconfigure(i, weight=1, uniform="tiles")
+
+        foot = ui.FlowFrame(page)
+        foot.pack(side="bottom", fill="x")     # packed before the tabs so it is never squeezed off-screen
+        self.nb = ui.Pivot(page)
+        self.nb.pack(fill="both", expand=True, pady=(12, 10))
+        self.tab_dupes = self._build_dupes_tab(self.nb)
+        self.tab_shrink = self._build_shrink_tab(self.nb)
+        self.nb.add(self.tab_dupes, text="Duplicates")
+        self.nb.add(self.tab_shrink, text="Shrink")
+
+        foot.add(ttk.Button(foot, text="← Scan again", command=lambda: self.show("scan")))
+        foot.add(ttk.Button(foot, text="Export list…", command=self._export))
+        foot.add(ttk.Button(foot, text="Next: choose what to do  →", style="Big.Accent.TButton",
+                            command=lambda: (self._prepare_run_page(), self.show("run"))), right=True)
+        self.review_note = ttk.Label(page, text="", foreground=MUTED)
+        return page
+
+    def _build_dupes_tab(self, nb):
+        tab = ttk.Frame(nb, padding=(0, 10, 0, 0))
+        tb = ui.FlowFrame(tab)
+        tb.pack(fill="x", pady=(0, 8))
+        keep = ttk.Frame(tb)
+        ttk.Label(keep, text="Keep:").pack(side="left")
+        self.keep_cb = ttk.Combobox(keep, values=list(dupes.KEEP_RULES.values()), state="readonly", width=24)
+        self.keep_cb.set(dupes.KEEP_RULES.get(self.v["keep_rule"].get(), dupes.KEEP_RULES["oldest"]))
+        self.keep_cb.pack(side="left", padx=(6, 0))
+        self.keep_cb.bind("<<ComboboxSelected>>", lambda e: self._keep_rule_changed())
+        tb.add(keep)
+        self.keep_tb = tb
+        self.keep_folder = ttk.Entry(tb, textvariable=self.v["keep_folder"], width=22)
+        self.keep_apply = tb.add(ttk.Button(tb, text="Apply to all groups", command=self._apply_keep_rule))
+        show = ttk.Frame(tb)
+        ttk.Label(show, text="Show:").pack(side="left")
+        self.filter_cb = ttk.Combobox(show, values=list(FILTERS), state="readonly", width=32)
+        self.filter_cb.set("All matches")
+        self.filter_cb.bind("<<ComboboxSelected>>", lambda e: self._fill_dupes())
+        self.filter_cb.pack(side="left", padx=(6, 0))
+        tb.add(show, space=10)
+        tb.add(ttk.Button(tb, text="Tick sure matches", command=lambda: self._dup_tick("sure")), right=True)
+        tb.add(ttk.Button(tb, text="Untick all", command=lambda: self._dup_tick("none")), right=True)
+
+        pw = ttk.PanedWindow(tab, orient="horizontal")
+        pw.pack(fill="both", expand=True)
+        cols = ("act", "match", "size", "modified", "where", "notes")
+        left, self.dt = ui.table(pw, dict(columns=cols, show="tree headings", selectmode="browse"))
+        self.dt.heading("#0", text="File")
+        self.dt.column("#0", width=self.px(220), minwidth=self.px(140), stretch=True)
+        for c, h, w, a in (("act", "Action", 95, "w"), ("match", "Match", 150, "w"), ("size", "Size", 105, "e"),
+                           ("modified", "Modified", 125, "w"), ("where", "Folder", 140, "w"), ("notes", "Notes", 130, "w")):
+            self.dt.heading(c, text=h)
+            self.dt.column(c, width=self.px(w), minwidth=self.px(min(w, 80)), anchor=a, stretch=c in ("where",))
+        self.dt.tag_configure("group", font=("Segoe UI Semibold", 10))
+        self.dt.tag_configure("keep", foreground="#1A7F37")
+        self.dt.tag_configure("remove", foreground="#C42B1C")
+        self.dt.bind("<Button-1>", self._dup_click)
+        self.dt.bind("<Button-3>", self._dup_menu)
+        self.dt.bind("<<TreeviewSelect>>", lambda e: self._dup_selected())
+        self.dt.bind("<space>", lambda e: self._dup_toggle_selected())
+        pw.add(left, weight=3)
+
+        right = ttk.Frame(pw, padding=(14, 0, 0, 0), width=self.px(390))
+        pw.add(right, weight=1)
+        # packed first so it always keeps its space; the preview images give way on short windows
+        ui.WrapLabel(right, text="★ kept   ☑ removed   ☐ left alone\n"
+                                 "Only Exact and Same content are ticked for you; tick others after checking.",
+                     foreground=MUTED).pack(fill="x", side="bottom", pady=(10, 0))
+        ttk.Label(right, text="Compare", font=("Segoe UI Semibold", 13)).pack(anchor="w")
+        thumbs = ttk.Frame(right)
+        thumbs.pack(fill="x", pady=8)
+        self.pv = []
+        for i, cap in enumerate(("Copy that is kept", "Selected copy")):
+            f = ttk.Frame(thumbs)
+            f.grid(row=0, column=i, padx=(0, 12), sticky="new")
+            thumbs.columnconfigure(i, weight=1, uniform="pv")
+            ttk.Label(f, text=cap, foreground=MUTED).pack(anchor="w")
+            img = ttk.Label(f, text="", anchor="center")
+            img.pack(anchor="w", pady=4)
+            name = ui.WrapLabel(f, text="")
+            name.pack(fill="x")
+            self.pv.append((img, name))
+        self.pv_reason = ui.WrapLabel(right, text="Select a duplicate to compare it with the copy that is kept.",
+                                      foreground=MUTED)
+        self.pv_reason.pack(fill="x", pady=(6, 10))
+        b = ui.FlowFrame(right, gap=6)
+        b.pack(fill="x")
+        self.pv_keep = b.add(ttk.Button(b, text="Keep this copy instead", command=self._make_keeper))
+        b.add(ttk.Button(b, text="Open", command=lambda: self._sel_path() and open_path(self._sel_path())))
+        b.add(ttk.Button(b, text="Show in folder", command=lambda: self._sel_path() and reveal(self._sel_path())))
+        self.dup_empty = ttk.Label(tab, text="", foreground=MUTED, font=("Segoe UI", 12))
+        return tab
+
+    def _build_shrink_tab(self, nb):
+        tab = ttk.Frame(nb, padding=(0, 10, 0, 0))
+        tb = ui.FlowFrame(tab, gap=6)
+        tb.pack(fill="x", pady=(0, 8))
+        tb.add(ttk.Button(tb, text="Tick suggested", command=lambda: self._tick("suggested")))
+        tb.add(ttk.Button(tb, text="Tick all", command=lambda: self._tick("all")))
+        tb.add(ttk.Button(tb, text="Untick all", command=lambda: self._tick("none")))
+        tb.add(ttk.Label(tb, text="Click a row's box (or press Space) to tick it. Double-click to show it in its folder.",
+                         foreground=MUTED), space=8)
+        cols = (("sel", "", 36, "center"), ("file", "File", 300, "w"), ("type", "Type", 55, "w"),
+                ("size", "Size", 90, "e"), ("desc", "Details", 250, "w"), ("pot", "Potential", 90, "center"),
+                ("sugg", "Suggested", 130, "w"), ("status", "Result", 150, "w"), ("new", "New size", 90, "e"),
+                ("saved", "Saved", 120, "e"))
+        self.shrink_cols = cols
+        f, self.st = ui.table(tab, dict(columns=[c[0] for c in cols], show="headings", selectmode="extended"))
+        f.pack(fill="both", expand=True)
+        for cid, head, w, anc in cols:
+            self.st.heading(cid, text=head, command=lambda c=cid: self._sort_by(c))
+            self.st.column(cid, width=self.px(w), minwidth=self.px(min(w, 60 if cid != "file" else 200)),
+                           anchor=anc, stretch=cid == "file")
+        self.st.tag_configure("skip", foreground="#8A8A8A")
+        self.st.tag_configure("ok", foreground="#1A7F37")
+        self.st.tag_configure("err", foreground="#C42B1C")
+        self.st.bind("<Button-1>", self._shrink_click)
+        self.st.bind("<space>", lambda e: self._toggle(self.st.selection()))
+        self.st.bind("<Double-1>", lambda e: (self.st.identify_row(e.y) and
+                                              reveal(self.rows[self.st.identify_row(e.y)]["a"].path)))
+        self.st.bind("<<TreeviewSelect>>", lambda e: self._shrink_detail())
+        self.shrink_detail = ui.WrapLabel(tab, text="", foreground=MUTED)
+        self.shrink_detail.pack(fill="x", pady=(6, 0))
+        return tab
+
+    # ------------------------------------------------------------------ page 3: run options
+    def _build_run(self, parent):
+        page = ttk.Frame(parent)
+        foot = ui.FlowFrame(page, padding=(30, 10, 30, 18), gap=18)
+        foot.pack(side="bottom", fill="x")
+        ttk.Separator(page).pack(side="bottom", fill="x")
+        scroller = ui.ScrollFrame(page)
+        scroller.pack(fill="both", expand=True)
+        inner = ttk.Frame(scroller.inner, padding=(30, 18, 30, 10))
+        inner.pack(fill="both", expand=True)
+        ttk.Label(inner, text="What should happen?", font=("Segoe UI Semibold", 20)).pack(anchor="w")
+        ui.WrapLabel(inner, text="Duplicates are dealt with first, then the remaining files are shrunk.",
+                     foreground=MUTED).pack(fill="x", pady=(2, 14))
+        cols = ttk.Frame(inner)
+        cols.pack(fill="x")
+        self.run_cols = cols
+        self._run_stacked = None
+
+        # duplicates card
+        self.c_dup = Card(cols, "Duplicates")
+        self.c_dup_info = ui.WrapLabel(self.c_dup, text="", foreground=MUTED)
+        self.c_dup_info.pack(fill="x", pady=(2, 10))
+        for val, label, desc in (
+                ("quarantine", "Move to a quarantine folder (recommended)",
+                 "Files are moved, not deleted. Every move is recorded so it can be undone."),
+                ("quarantine_link", "Move to quarantine and leave a shortcut",
+                 "Anyone opening the old location is taken to the copy that was kept."),
+                ("delete", "Delete permanently",
+                 "Cannot be undone. Files on network shares skip the Recycle Bin.")):
+            ttk.Radiobutton(self.c_dup, text=label, value=val, variable=self.v["dup_action"],
+                            command=self._dup_action_changed).pack(anchor="w", pady=(4, 0))
+            ui.WrapLabel(self.c_dup, text=desc, foreground=MUTED).pack(fill="x", padx=(28, 0))
+        self.qrow = ttk.Frame(self.c_dup)
+        self.qrow.pack(fill="x", pady=(14, 0))
+        ttk.Label(self.qrow, text="Quarantine folder").pack(anchor="w")
+        r = ttk.Frame(self.qrow)
+        r.pack(fill="x", pady=4)
+        ttk.Entry(r, textvariable=self.v["quarantine"], style="Fast.TEntry").pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text="Browse…", command=lambda: self._pick_dir("quarantine", "Quarantine folder")).pack(
+            side="left", padx=(6, 0))
+        ui.WrapLabel(self.qrow, text="Tip: use a folder outside the scanned folder, on the same drive or share "
+                                     "(moves are then instant).", foreground=MUTED).pack(fill="x")
+
+        # shrink card
+        self.c_shr = Card(cols, "Shrink")
+        self.c_shr_info = ui.WrapLabel(self.c_shr, text="", foreground=MUTED)
+        self.c_shr_info.pack(fill="x", pady=(2, 10))
+        for val, label, desc in (
+                ("lossless", "Lossless", "Pixels stay bit-for-bit identical. Biggest wins on black & white scans and uncompressed TIFFs."),
+                ("visual", "Visually lossless", "Much smaller colour/grey scans and high-quality photos. Looks the same; pixels change slightly.")):
+            ttk.Radiobutton(self.c_shr, text=label, value=val, variable=self.v["mode"]).pack(anchor="w", pady=(4, 0))
+            ui.WrapLabel(self.c_shr, text=desc, foreground=MUTED).pack(fill="x", padx=(28, 0))
+        ttk.Label(self.c_shr, text="Back up originals to (recommended)").pack(anchor="w", pady=(14, 0))
+        r = ttk.Frame(self.c_shr)
+        r.pack(fill="x", pady=4)
+        ttk.Entry(r, textvariable=self.v["backup"], style="Fast.TEntry").pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text="Browse…", command=lambda: self._pick_dir("backup", "Backup folder for originals")).pack(
+            side="left", padx=(6, 0))
+        self.adv_btn = ttk.Button(self.c_shr, text="", style="Toolbutton", command=self._toggle_adv)
+        self.adv_btn.pack(anchor="w", pady=(10, 0))
+        self.adv = ttk.Frame(self.c_shr)
+        a1 = ui.FlowFrame(self.adv, gap=4)
+        a1.pack(fill="x", pady=2)
+        a1.add(ttk.Label(a1, text="Visually lossless: downsample PDF images above"))
+        a1.add(ttk.Spinbox(a1, from_=150, to=2400, increment=50, textvariable=self.v["over_dpi"], width=5))
+        a1.add(ttk.Label(a1, text="dpi to"))
+        a1.add(ttk.Spinbox(a1, from_=100, to=1200, increment=50, textvariable=self.v["target_dpi"], width=5))
+        a1.add(ttk.Label(a1, text="dpi"))
+        a2 = ui.FlowFrame(self.adv, gap=4)
+        a2.pack(fill="x", pady=2)
+        a2.add(ttk.Label(a2, text="JPEG quality (PDF images and photos)"))
+        a2.add(ttk.Spinbox(a2, from_=50, to=100, textvariable=self.v["quality"], width=4))
+        a2.add(ttk.Checkbutton(a2, text="Store colour scans that are really grey as grey", variable=self.v["gray"]),
+               space=10)
+        a3 = ui.FlowFrame(self.adv, gap=4)
+        a3.pack(fill="x", pady=2)
+        a3.add(ttk.Label(a3, text="Only replace a file if it shrinks by at least"))
+        a3.add(ttk.Spinbox(a3, from_=0, to=90, textvariable=self.v["min_pct"], width=4))
+        a3.add(ttk.Label(a3, text="%"))
+        a3.add(ttk.Checkbutton(a3, text="Leave PDF/A files alone", variable=self.v["skip_pdfa"]), space=10)
+        self._show_adv(self.v["show_adv"].get())
+
+        foot.add(ttk.Button(foot, text="← Back to review", command=lambda: self.show("review")))
+        foot.add(ttk.Checkbutton(foot, text="Preview only - measure and list what would happen, change nothing",
+                                 variable=self.v["dry_run"], style="Switch.TCheckbutton",
+                                 command=self._update_run_btn), right=True)
+        self.run_btn = foot.add(ttk.Button(foot, text="Run", style="Big.Accent.TButton", command=self._run), right=True)
+        self._update_run_btn()
+        cols.bind("<Configure>", self._run_reflow, add="+")
+        self._run_reflow()
+        return page
+
+    def _run_reflow(self, e=None):
+        """Cards side by side when there is room, stacked when the window is narrow."""
+        w = e.width if e else self.px(1300)
+        stacked = w < self.px(860)
+        if stacked == self._run_stacked:
+            return
+        self._run_stacked = stacked
+        cols, gap = self.run_cols, self.px(10)
+        if stacked:
+            cols.columnconfigure(1, weight=0, uniform="")
+            cols.columnconfigure(0, weight=1, uniform="")
+            self.c_dup.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, gap))
+            self.c_shr.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+        else:
+            cols.columnconfigure(0, weight=1, uniform="c")
+            cols.columnconfigure(1, weight=1, uniform="c")
+            self.c_dup.grid(row=0, column=0, sticky="nsew", padx=(0, gap), pady=0)
+            self.c_shr.grid(row=0, column=1, sticky="nsew", padx=(gap, 0), pady=0)
+
+    def _toggle_adv(self):
+        self.v["show_adv"].set(not self.v["show_adv"].get())
+        self._show_adv(self.v["show_adv"].get())
+
+    def _show_adv(self, on):
+        self.adv_btn.config(text=("▾ Advanced settings" if on else "▸ Advanced settings"))
+        if on:
+            self.adv.pack(anchor="w", fill="x", pady=(4, 0))
+        else:
+            self.adv.pack_forget()
+
+    def _dup_action_changed(self):
+        on = self.v["dup_action"].get() != "delete"
+        for w in self.qrow.winfo_children():
+            for c in [w] + list(w.winfo_children()):
+                try:
+                    c.configure(state="normal" if on else "disabled")
+                except tk.TclError:
+                    pass
+
+    def _update_run_btn(self):
+        self.run_btn.config(text="Run preview" if self.v["dry_run"].get() else "Run now")
+
+    def _prepare_run_page(self):
+        n_d, b_d = self._dup_plan_size()
+        looks = sum(1 for j in self._dup_jobs() if j.tier not in dupes.AUTO_TIERS)
+        if not self.groups and not self.v["do_dupes"].get():
+            self.c_dup_info.config(text="Duplicates were not part of this scan.")
+        else:
+            self.c_dup_info.config(text=(f"{n_d} file(s) ticked for removal, freeing {human(b_d)}."
+                                         + (f" {looks} of them are look-alike or possible matches you ticked by hand."
+                                            if looks else "")) if n_d else "No duplicates are ticked.")
+        todo = [d for d in self.rows.values() if d["sel"] and not d["a"].skip_reason
+                and not self.dup_sel.get(d["a"].path)]
+        cap = self._max_px()
+        cap_txt = (f" Pictures larger than {cap} px on the long side are scaled down (set on the Scan page)."
+                   if cap else "")
+        self.c_shr_info.config(text=(f"{len(todo)} file(s) ticked, {human(sum(d['a'].size for d in todo))} in total.{cap_txt}"
+                                     if todo else ("No files are ticked." if self.rows else
+                                                   "Shrinking was not part of this scan.")))
+        self._dup_action_changed()
+
+    # ------------------------------------------------------------------ results page
+    def _build_results(self, parent):
+        page = ttk.Frame(parent, padding=(30, 18, 30, 18))
+        self.res_title = ttk.Label(page, text="Done", font=("Segoe UI Semibold", 20))
+        self.res_title.pack(anchor="w")
+        self.res_sub = ui.WrapLabel(page, text="", foreground=MUTED)
+        self.res_sub.pack(fill="x", pady=(2, 14))
+        tiles = ttk.Frame(page)
+        tiles.pack(fill="x")
+        self.r_total = Stat(tiles, "Space freed")
+        self.r_dupes = Stat(tiles, "Duplicates")
+        self.r_shrink = Stat(tiles, "Shrunk")
+        for i, t in enumerate((self.r_total, self.r_dupes, self.r_shrink)):
+            t.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            tiles.columnconfigure(i, weight=1, uniform="tiles")
+        foot = ui.FlowFrame(page, gap=6)
+        foot.pack(side="bottom", fill="x", pady=(14, 0))
+        ttk.Label(page, text="Details", font=("Segoe UI Semibold", 13)).pack(anchor="w", pady=(18, 6))
+        f, self.rt = ui.table(page, dict(columns=("what", "status", "saved", "detail"), show="tree headings"))
+        f.pack(fill="both", expand=True)
+        self.rt.heading("#0", text="File")
+        self.rt.column("#0", width=self.px(360), minwidth=self.px(200), stretch=True)
+        for c, h, w in (("what", "Step", 110), ("status", "Result", 120), ("saved", "Saved", 110), ("detail", "Detail", 420)):
+            self.rt.heading(c, text=h)
+            self.rt.column(c, width=self.px(w), minwidth=self.px(min(w, 90)), stretch=c == "detail")
+        self.rt.tag_configure("err", foreground="#C42B1C")
+        foot.add(ttk.Button(foot, text="New scan", command=lambda: self.show("scan")))
+        foot.add(ttk.Button(foot, text="Back to review", command=lambda: self.show("review")))
+        self.b_report = foot.add(ttk.Button(foot, text="Open report",
+                                            command=lambda: self.last_report and open_path(self.last_report)))
+        self.b_quar = foot.add(ttk.Button(foot, text="Open quarantine folder",
+                                          command=lambda: self.manifest and reveal(self.manifest)))
+        self.b_undo = foot.add(ttk.Button(foot, text="Undo duplicate removal", command=lambda: self._restore(self.manifest)))
+        self.res_foot = foot
+        self.b_real = foot.add(ttk.Button(foot, text="Run for real now", style="Big.Accent.TButton",
+                                          command=self._run_for_real), right=True)
+        return page
+
+    # ------------------------------------------------------------------ busy view
+    def _build_busy(self, parent):
+        page = ttk.Frame(parent)
+        box = ttk.Frame(page)
+        box.place(relx=0.5, rely=0.47, anchor="center")
+        self.busy_title = ttk.Label(box, text="Working…", font=("Segoe UI Semibold", 18))
+        self.busy_title.pack(pady=(0, 2))
+        self.busy_sub = ttk.Label(box, text="", font=("Segoe UI Semibold", 11))
+        self.busy_sub.pack(pady=(0, 10))
+        self.anim = anim.CrushAnimation(box, caption=lambda: self.busy_line, zoom=1.6 * self.k)
+        self.anim.set_dark(self.v["theme"].get() == "dark", animate=False)
+        self.anim.pack()
+        self.busy_prog = ttk.Progressbar(box, length=int(anim.W * 1.6 * self.k), mode="indeterminate")
+        self.busy_prog.pack(pady=(14, 6))
+        self.busy_status = ttk.Label(box, text="", foreground=MUTED, anchor="center")
+        self.busy_status.pack(fill="x")
+        self.busy_stop = ttk.Button(box, text="Stop", command=self._stop)
+        self.busy_stop.pack(pady=(12, 0))
+        self._busy_box = box
+        page.bind("<Configure>", self._busy_fit, add="+")
+        return page
+
+    def _busy_fit(self, e):
+        """Shrink or grow the cartoon so the whole busy view always fits the window."""
+        other = self._busy_box.winfo_reqheight() - self.anim.winfo_reqheight()
+        z = min((e.height - other - self.px(30)) / anim.H, (e.width - self.px(40)) / anim.W, 1.6 * self.k)
+        z = max(round(z, 2), 0.6)
+        if abs(z - self.anim.zoom) > 0.04:
+            self.anim.set_zoom(z)
+            self.busy_prog.configure(length=int(anim.W * z))
+        self.busy_status.configure(wraplength=max(int(anim.W * z), 200))
+
+    def _busy(self, what: str, title: str, preview: bool = False):
+        self.activity = what
+        self.errors = []
+        self.busy_title.config(text=title)
+        if preview:
+            self.busy_sub.config(text="✓  Preview only - nothing is being changed", foreground="#1A7F37")
+        elif what == "run":
+            self.busy_sub.config(text="Changing files - Stop finishes the current file safely first",
+                                 foreground="#C42B1C" if self.v["theme"].get() == "light" else "#FF99A4")
+        else:
+            self.busy_sub.config(text="Nothing is changed while scanning" if what == "scan" else "",
+                                 foreground=MUTED)
+        self.busy_preview = preview
+        self.busy_status.config(text="")
+        self.busy_line = ("", "")
+        self.busy_prog.config(mode="indeterminate", value=0)
+        self.busy_prog.start(12)
+        self.busy_stop.config(state="normal", text="Stop")
+        self.anim.start("rummage" if what in ("scan", "restore") else ("rehearse" if preview else "crush"))
+        self.show("busy")
+
+    def _idle(self):
+        self.activity = ""
+        self.anim.stop()
+        self.busy_prog.stop()
+
+    def _stop(self):
+        self.cancel.set()
+        self.busy_stop.config(state="disabled", text="Stopping after the current file…")
+
+    def _start_worker(self, target, args):
+        self.cancel.clear()
+        self._dead_polls = 0
+        self.worker = self._mp.Process(target=target, args=args, daemon=True)
+        self.worker.start()
+
+    # ------------------------------------------------------------------ scan
+    def _rel(self, path):
+        try:
+            r = os.path.relpath(path, self.scan_root)
+            return path if r.startswith("..") else r
+        except ValueError:
+            return path
+
+    def _scan(self):
+        root = self.v["folder"].get().strip().strip('"')
+        if not root or not os.path.isdir(root):
+            messagebox.showerror(APP, "Choose a folder that exists.")
+            return
+        types = tuple(t for t, k in (("pdf", "do_pdf"), ("pictures", "do_pics"), ("office", "do_office")) if self.v[k].get())
+        tasks = {"dupes": self.v["do_dupes"].get(), "shrink": self.v["do_shrink"].get(), "visual": self.v["visual"].get(),
+                 "types": types, "max_px": self._max_px()}
+        if tasks["max_px"] is None:
+            messagebox.showerror(APP, "Enter the picture size cap as a whole number of pixels (at least 100).")
+            return
+        if not types:
+            messagebox.showinfo(APP, "Choose at least one file type: PDFs, pictures or Word & Excel.")
+            return
+        if not tasks["dupes"] and not tasks["shrink"]:
+            messagebox.showinfo(APP, "Turn on at least one thing to look for.")
+            return
+        try:
+            min_bytes = int(float(self.v["min_mb"].get()) * 1048576)
+        except ValueError:
+            min_bytes = 0
+        self._save_settings()
+        self.scan_root = os.path.normpath(root)
+        self.rows.clear()
+        self.st.delete(*self.st.get_children())
+        self.groups, self.dup_sel, self.dup_results, self.manifest = [], {}, [], ""
+        self.scan_tasks = tasks
+        exclude = [self.v["quarantine"].get(), self.v["backup"].get()]
+        self._busy("scan", "Scanning")
+        self._start_worker(worker.scan, (root, self.v["recurse"].get(), min_bytes, tasks, exclude, self.q, self.cancel))
+
+    def _scan_finished(self):
+        self.scanned = True
+        self._apply_keep_rule(quiet=True)
+        self._fill_dupes()
+        self._update_review()
+        self._idle()
+        self.nb.select(self.tab_dupes if self.scan_tasks.get("dupes") else self.tab_shrink)
+        self.show("review")
+        if self.errors:
+            messagebox.showwarning(APP, "\n".join(self.errors[:5]))
+
+    # ------------------------------------------------------------------ duplicates review
+    def _keep_rule_key(self):
+        label = self.keep_cb.get()
+        return next((k for k, v in dupes.KEEP_RULES.items() if v == label), "oldest")
+
+    def _keep_rule_changed(self):
+        k = self._keep_rule_key()
+        self.v["keep_rule"].set(k)
+        if k == "folder":
+            if not self.keep_tb.has(self.keep_folder):
+                self.keep_tb.add(self.keep_folder, after=self.keep_cb.master)
+        elif self.keep_tb.has(self.keep_folder):
+            self.keep_tb.remove(self.keep_folder)
+
+    def _auto_ticks(self, g):
+        rel = g.relations()
+        for m in g.members:
+            t = rel.get(m.path, ("", 0, ""))[0]
+            self.dup_sel[m.path] = m.path != g.keeper and t in dupes.AUTO_TIERS
+
+    def _apply_keep_rule(self, quiet=False):
+        rule, pref = self._keep_rule_key(), self.v["keep_folder"].get()
+        for g in self.groups:
+            g.keeper = dupes.choose_keeper(g, rule, pref)
+            self._auto_ticks(g)
+        if not quiet:
+            self._fill_dupes()
+            self._update_review()
+
+    def _dup_tick(self, how):
+        for g in self.groups:
+            if how == "sure":
+                self._auto_ticks(g)
+            else:
+                for m in g.members:
+                    self.dup_sel[m.path] = False
+        self._fill_dupes()
+        self._update_review()
+
+    def _fill_dupes(self):
+        t = self.dt
+        open_state = {iid: t.item(iid, "open") for iid in t.get_children()}
+        t.delete(*t.get_children())
+        self._dup_iids.clear()
+        want = FILTERS.get(self.filter_cb.get())
+        if not self.groups:
+            msg = ("No duplicates found." if getattr(self, "scan_tasks", {}).get("dupes")
+                   else "Duplicates were not part of this scan.")
+            t.insert("", "end", text=msg)
+            return
+        many = len(self.groups) > 40
+        for g in self.groups:
+            rel = g.relations()
+            others = [(p, rel[p]) for p in rel if p != g.keeper]
+            if want and not any(r[0] in want for p, r in others):
+                continue
+            free = sum(g.member(p).size for p, _ in others if self.dup_sel.get(p))
+            gi = f"g{g.gid}"
+            label = f"{os.path.basename(g.keeper)}"
+            t.insert("", "end", iid=gi, text=label, open=open_state.get(gi, not many), tags=("group",),
+                     values=("", f"{dupes.TIER_LABEL[g.tier]} · {g.confidence}%", f"{human(free)} to free" if free else "",
+                             "", f"{len(g.members)} copies", "⚠ permissions differ" if g.acl_differs else ""))
+            self._dup_iids[gi] = ("g", g)
+            order = [g.keeper] + sorted((p for p, _ in others), key=lambda p: -rel[p][1])
+            for k, p in enumerate(order):
+                m = g.member(p)
+                keep = p == g.keeper
+                sel = self.dup_sel.get(p, False)
+                tier, conf, reason = rel.get(p, ("", 0, ""))
+                notes = []
+                if m.signed:
+                    notes.append("signed")
+                if g.acl_differs and m.acl and len({x.acl for x in g.members if x.acl}) > 1:
+                    notes.append("own permissions")
+                mi = f"m{g.gid}_{k}"
+                t.insert(gi, "end", iid=mi, text=os.path.basename(p),
+                         tags=("keep",) if keep else (("remove",) if sel else ()),
+                         values=("★ Keep" if keep else ("☑ Remove" if sel else "☐ Leave"),
+                                 "" if keep else f"{dupes.TIER_LABEL.get(tier, tier)} · {conf}%",
+                                 human(m.size), fmt_time(m.mtime_ns), os.path.dirname(self._rel(p)) or ".",
+                                 ", ".join(notes)))
+                self._dup_iids[mi] = ("m", g, p)
+
+    def _dup_click(self, e):
+        iid = self.dt.identify_row(e.y)
+        if not iid or self.dt.identify_column(e.x) != "#1":
+            return
+        info = self._dup_iids.get(iid)
+        if info and info[0] == "m":
+            _, g, p = info
+            if p != g.keeper:
+                self.dup_sel[p] = not self.dup_sel.get(p, False)
+                self._refresh_group(g, select=iid)
+                return "break"
+
+    def _dup_toggle_selected(self):
+        info = self._dup_iids.get(self.dt.focus())
+        if info and info[0] == "m" and info[2] != info[1].keeper:
+            self.dup_sel[info[2]] = not self.dup_sel.get(info[2], False)
+            self._refresh_group(info[1], select=self.dt.focus())
+
+    def _refresh_group(self, g, select=None):
+        y = self.dt.yview()[0]
+        self._fill_dupes()
+        self.dt.yview_moveto(y)
+        if select and self.dt.exists(select):
+            self.dt.selection_set(select)
+            self.dt.focus(select)
+        self._update_review()
+
+    def _dup_menu(self, e):
+        iid = self.dt.identify_row(e.y)
+        info = self._dup_iids.get(iid)
+        if not info or info[0] != "m":
+            return
+        self.dt.selection_set(iid)
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Keep this copy", command=self._make_keeper)
+        m.add_command(label="Open", command=lambda: open_path(info[2]))
+        m.add_command(label="Show in folder", command=lambda: reveal(info[2]))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _sel_info(self):
+        return self._dup_iids.get(self.dt.focus() or (self.dt.selection() or [""])[0])
+
+    def _sel_path(self):
+        info = self._sel_info()
+        if not info:
+            return ""
+        return info[2] if info[0] == "m" else info[1].keeper
+
+    def _make_keeper(self):
+        info = self._sel_info()
+        if not info or info[0] != "m":
+            return
+        g, p = info[1], info[2]
+        if p == g.keeper:
+            return
+        g.keeper = p
+        self._auto_ticks(g)
+        self._refresh_group(g, select=f"m{g.gid}_0")
+
+    def _dup_selected(self):
+        info = self._sel_info()
+        if not info:
+            return
+        g = info[1]
+        if info[0] == "m":
+            p = info[2]
+        else:
+            rel = g.relations()
+            p = max((x for x in rel if x != g.keeper), key=lambda x: rel[x][1], default=g.keeper)
+        rel = g.relations()
+        tier, conf, reason = rel.get(p, ("keeper", 101, ""))
+        for (img, name), path in zip(self.pv, (g.keeper, p)):
+            name.config(text=f"{self._rel(path)}\n{human(g.member(path).size)} · {fmt_time(g.member(path).mtime_ns)}")
+            img.config(image="", text="Loading preview…")
+            img._path = path
+            self._thumb(path)
+        if p == g.keeper:
+            self.pv_reason.config(text="This is the copy that is kept. Select another copy to compare.")
+        else:
+            warn = ""
+            if g.acl_differs:
+                warn = ("\n⚠ The copies in this group have different folder permissions - some people may be able "
+                        "to open one copy but not the other.")
+            self.pv_reason.config(text=f"{dupes.TIER_LABEL.get(tier, tier)} · {conf}% sure\n{reason}{warn}")
+        self.pv_keep.config(state="normal" if info[0] == "m" and p != g.keeper else "disabled")
+
+    def _thumb(self, path):
+        if path in self._thumbs:
+            self._show_thumb(path)
+            return
+
+        def job():
+            if office.kind_of(path):
+                try:
+                    im = office.thumbnail(path, 170)
+                except Exception:
+                    im = None
+                self._thumb_q.put((path, im))
+                return
+            if pictures.is_picture(path):
+                try:
+                    im = pictures.thumbnail(path, 170)
+                except Exception:
+                    im = None
+                self._thumb_q.put((path, im))
+                return
+            try:
+                import pypdfium2 as pdfium
+                doc = pdfium.PdfDocument(path)
+                try:
+                    page = doc[0]
+                    scale = 170 / max(page.get_width(), 1)
+                    im = page.render(scale=scale).to_pil().convert("RGB")
+                    page.close()
+                finally:
+                    doc.close()
+            except Exception:
+                im = None
+            self._thumb_q.put((path, im))
+        self._thumb_pool.submit(job)
+
+    def _show_thumb(self, path):
+        for img, _ in self.pv:
+            if getattr(img, "_path", None) == path:
+                ph = self._thumbs.get(path)
+                if ph is None:
+                    img.config(image="", text="(no preview)")
+                else:
+                    img.config(image=ph, text="")
+
+    # ------------------------------------------------------------------ shrink review
+    def _values(self, d):
+        a, r = d["a"], d.get("r")
+        dup = self.dup_sel.get(a.path)
+        vals = {
+            "sel": "–" if dup else ("☑" if d["sel"] else "☐"),
+            "file": self._rel(a.path), "type": a.type_label, "size": human(a.size),
+            "desc": (f"{a.describe} · {a.mb_per_page:.2f} MB/page" if a.kind == "pdf" and a.pages else a.describe),
+            "pot": a.potential, "sugg": a.suggestion,
+            "status": "Duplicate - removed first" if dup and not r else (r.status if r else ""),
+            "new": human(r.new) if r and r.new else "",
+            "saved": f"{human(r.saved)} ({r.saved_pct:.0f}%)" if r and r.saved > 0 else "",
+        }
+        return [vals[c[0]] for c in self.shrink_cols]
+
+    def _tags(self, d):
+        r = d.get("r")
+        if d["a"].skip_reason or self.dup_sel.get(d["a"].path):
+            return ("skip",)
+        if r and r.status == "Error":
+            return ("err",)
+        if r and r.status in ("Saved", "Dry run"):
+            return ("ok",)
+        return ()
+
+    def _refresh_row(self, iid):
+        d = self.rows[iid]
+        self.st.item(iid, values=self._values(d), tags=self._tags(d))
+
+    def _refresh_rows(self):
+        for iid in self.rows:
+            self._refresh_row(iid)
+
+    def _shrink_click(self, e):
+        if self.st.identify_region(e.x, e.y) == "cell" and self.st.identify_column(e.x) == "#1":
+            iid = self.st.identify_row(e.y)
+            if iid:
+                self._toggle([iid])
+                return "break"
+
+    def _toggle(self, iids):
+        for iid in iids:
+            d = self.rows[iid]
+            if d["a"].skip_reason and not d["sel"]:
+                continue
+            d["sel"] = not d["sel"]
+            self._refresh_row(iid)
+        self._update_review()
+
+    def _tick(self, how):
+        for iid, d in self.rows.items():
+            d["sel"] = (how == "all" and not d["a"].skip_reason) or \
+                       (how == "suggested" and d["a"].potential in ("High", "Medium"))
+            self._refresh_row(iid)
+        self._update_review()
+
+    def _shrink_detail(self):
+        sel = self.st.selection()
+        if not sel:
+            return
+        d = self.rows[sel[0]]
+        a, r = d["a"], d.get("r")
+        if a.kind == "pdf":
+            enc = ", ".join(f"{k}×{v}" for k, v in a.encodings.most_common()) or "-"
+            bits = [f"Images: {a.images} ({enc})", f"highest resolution {a.max_dpi:.0f} dpi" if a.max_dpi else "",
+                    f"flags: {a.flags}" if a.flags else "", (r.detail if r else a.error)]
+        else:
+            bits = [f"{a.type_label} {a.describe}", f"flags: {a.flags}" if a.flags else "", (r.detail if r else a.error)]
+        self.shrink_detail.config(text="   ·   ".join(b for b in bits if b))
+
+    def _sort_by(self, col):
+        key_fn = {"size": lambda d: d["a"].size,
+                  "pot": lambda d: {"High": 3, "Medium": 2, "Low": 1}.get(d["a"].potential, 0),
+                  "new": lambda d: (d["r"].new if d.get("r") else 0),
+                  "saved": lambda d: (d["r"].saved if d.get("r") else 0), "sel": lambda d: d["sel"]}.get(col)
+        numeric = key_fn is not None
+        if not numeric:
+            idx = [c[0] for c in self.shrink_cols].index(col)
+            key_fn = lambda d, i=idx: str(self._values(d)[i]).lower()  # noqa: E731
+        desc = (not self._sort[1]) if self._sort[0] == col else numeric
+        self._sort = (col, desc)
+        for n, iid in enumerate(sorted(self.rows, key=lambda i: key_fn(self.rows[i]), reverse=desc)):
+            self.st.move(iid, "", n)
+
+    def _dup_jobs(self):
+        jobs = []
+        for g in self.groups:
+            rel = g.relations()
+            k = g.member(g.keeper)
+            for m in g.members:
+                if m.path != g.keeper and self.dup_sel.get(m.path):
+                    tier, conf, _ = rel.get(m.path, ("possible", 0, ""))
+                    jobs.append(dupes.RemovalJob(m.path, g.keeper, tier, conf, m.size, m.mtime_ns, k.mtime_ns))
+        return jobs
+
+    def _dup_plan_size(self):
+        jobs = self._dup_jobs()
+        return len(jobs), sum(j.size for j in jobs)
+
+    def _update_review(self):
+        n, size = self.found[:2]
+        kinds = self.found[2] if len(self.found) > 2 else {}
+        split = " · ".join(f"{kinds[k]:,} {w}" for k, w in (("pdf", "PDFs"), ("pictures", "pictures"), ("office", "Word/Excel")) if kinds.get(k))
+        self.t_found.set(f"{n:,}", f"{split + ' · ' if split else ''}{human(size)} in total")
+        if self.groups:
+            sure = sum(1 for g in self.groups if g.tier in dupes.AUTO_TIERS)
+            n_d, b_d = self._dup_plan_size()
+            self.t_dupes.set(f"{len(self.groups):,} groups", f"{sure} sure · {len(self.groups) - sure} to review · "
+                                                             f"{human(b_d)} ticked to free")
+        else:
+            self.t_dupes.set("None" if getattr(self, "scan_tasks", {}).get("dupes") else "-",
+                             "no duplicates found" if getattr(self, "scan_tasks", {}).get("dupes") else "not scanned")
+        if self.rows:
+            hm = [d for d in self.rows.values() if d["a"].potential in ("High", "Medium")]
+            ticked = [d for d in self.rows.values() if d["sel"] and not self.dup_sel.get(d["a"].path)]
+            self.t_shrink.set(f"{len(hm):,} file{'s' if len(hm) != 1 else ''}", f"high or medium potential · {len(ticked)} ticked "
+                                                    f"({human(sum(d['a'].size for d in ticked))})")
+        else:
+            self.t_shrink.set("-", "not scanned" if not getattr(self, "scan_tasks", {}).get("shrink") else "nothing found")
+        self.nb.tab(self.tab_dupes, text=f"  Duplicates ({len(self.groups)})  ")
+        self.nb.tab(self.tab_shrink, text=f"  Shrink ({len(self.rows)})  ")
+        self._refresh_rows()
+
+    # ------------------------------------------------------------------ run
+    def _opts(self):
+        try:
+            target = int(self.v["target_dpi"].get())
+            return engine.Options(
+                mode=self.v["mode"].get(), target_dpi=target,
+                downsample_above=max(int(self.v["over_dpi"].get()) / target, 1.0),
+                jpeg_quality=int(self.v["quality"].get()), gray_detect=self.v["gray"].get(),
+                min_saving_pct=float(self.v["min_pct"].get()), dry_run=self.v["dry_run"].get(),
+                backup_dir=self.v["backup"].get().strip(), scan_root=self.scan_root, skip_pdfa=self.v["skip_pdfa"].get(),
+                pic_max_px=self._max_px() or 0)
+        except ValueError:
+            messagebox.showerror(APP, "Check the numbers under Advanced settings.")
+            return None
+
+    def _max_px(self):
+        """The picture size cap in pixels, 0 when off, None when the number is not valid."""
+        if not self.v["pic_cap"].get():
+            return 0
+        try:
+            n = int(float(self.v["pic_max_px"].get()))
+        except ValueError:
+            return None
+        return n if n >= 100 else None
+
+    def _run(self):
+        opts = self._opts()
+        if opts is None:
+            return
+        jobs = self._dup_jobs()
+        shrink = [(iid, d["a"].path) for iid, d in self.rows.items()
+                  if d["sel"] and not d["a"].skip_reason and not self.dup_sel.get(d["a"].path)]
+        if not jobs and not shrink:
+            messagebox.showinfo(APP, "Nothing is ticked. Go back to Review and tick duplicates or files to shrink.")
+            return
+        action = self.v["dup_action"].get()
+        quarantine = self.v["quarantine"].get().strip()
+        dry = self.v["dry_run"].get()
+        if jobs and action != "delete":
+            if not quarantine:
+                messagebox.showerror(APP, "Choose a quarantine folder for the duplicates.")
+                return
+            qn = os.path.normcase(os.path.abspath(quarantine))
+            if qn.startswith(os.path.normcase(os.path.abspath(self.scan_root)) + os.sep):
+                if not messagebox.askyesno(APP, "The quarantine folder is inside the scanned folder. It will be "
+                                                "skipped by future scans, but a folder outside is clearer. Continue?"):
+                    return
+            if not dry:
+                os.makedirs(quarantine, exist_ok=True)
+        if opts.backup_dir and not os.path.isdir(opts.backup_dir):
+            messagebox.showerror(APP, "The backup folder does not exist.")
+            return
+        if not dry:
+            lines = []
+            if jobs:
+                b = sum(j.size for j in jobs)
+                looks = sum(1 for j in jobs if j.tier not in dupes.AUTO_TIERS)
+                acl = sum(1 for g in self.groups if g.acl_differs and any(self.dup_sel.get(m.path) for m in g.members))
+                lines.append(f"• {dupes.ACTIONS[action]}: {len(jobs)} duplicate(s), {human(b)}")
+                if looks:
+                    lines.append(f"   including {looks} look-alike/possible match(es) you ticked by hand")
+                if acl:
+                    lines.append(f"   ⚠ {acl} group(s) have copies with different permissions")
+            if shrink:
+                lines.append(f"• Shrink {len(shrink)} file(s) - "
+                             f"{'lossless' if opts.mode == 'lossless' else 'visually lossless'}"
+                             f"{f', pictures over {opts.pic_max_px} px scaled down' if opts.pic_max_px else ''}"
+                             f"{'' if opts.backup_dir else ' - NO backup of originals'}")
+            msg = "This will change files:\n\n" + "\n".join(lines) + "\n\nContinue?"
+            icon = "warning"
+            if jobs and action == "delete":
+                msg = ("PERMANENT DELETE - files on network shares do not go to the Recycle Bin and cannot be "
+                       "restored by this tool.\n\n") + msg
+            if not messagebox.askyesno(APP, msg, icon=icon):
+                return
+        self._save_settings()
+        for d in self.rows.values():
+            d["r"] = None
+        self.dup_results, self.manifest = [], ""
+        self.run_started = time.strftime("%Y%m%d_%H%M%S")
+        self.run_dry = dry
+        plan = dict(dup_jobs=jobs, dup_action=action, quarantine=quarantine, scan_root=self.scan_root,
+                    dry_run=dry, shrink_jobs=shrink, opts=opts)
+        self._busy("run", "Previewing" if dry else "Working", preview=dry)
+        self._start_worker(worker.run, (plan, self.q, self.cancel))
+
+    def _run_for_real(self):
+        self.v["dry_run"].set(False)
+        self._update_run_btn()
+        self._run()
+
+    def _run_finished(self):
+        self._idle()
+        dry = self.run_dry
+        removed = [r for r in self.dup_results if r.status in ("Quarantined", "Deleted", "Would remove")]
+        freed_d = sum(r.size for r in removed)
+        res = [d["r"] for d in self.rows.values() if d.get("r")]
+        ok = [r for r in res if r.status in ("Saved", "Dry run")]
+        freed_s = sum(r.saved for r in ok)
+        errs = [r for r in res if r.status == "Error"] + [r for r in self.dup_results if r.status == "Error"]
+        self.res_title.config(text=("Preview complete" if dry else ("Stopped" if self.cancel.is_set() else "Done"))
+                              + (" - with some errors" if errs else ""))
+        self.res_sub.config(text=("Nothing was changed. This is what a real run would do."
+                                  if dry else "Duplicates were handled first, then the remaining files were shrunk."))
+        self.r_total.set(human(freed_d + freed_s), "could be freed" if dry else "freed")
+        verb = {"quarantine": "moved to quarantine", "quarantine_link": "moved to quarantine (shortcuts left)",
+                "delete": "deleted"}.get(self.v["dup_action"].get(), "removed")
+        self.r_dupes.set(f"{len(removed)} files", f"{human(freed_d)} {'would be ' + verb if dry else verb}"
+                         if self.dup_results else "none ticked")
+        self.r_shrink.set(f"{len(ok)} files", f"{human(freed_s)} {'could be saved' if dry else 'saved'}")
+        rt = self.rt
+        rt.delete(*rt.get_children())
+        for r in self.dup_results:
+            rt.insert("", "end", text=self._rel(r.path), tags=("err",) if r.status == "Error" else (),
+                      values=("Duplicate", r.status, human(r.size) if r in removed else "", r.detail))
+        for iid, d in self.rows.items():
+            r = d.get("r")
+            if r:
+                rt.insert("", "end", text=self._rel(r.path), tags=("err",) if r.status == "Error" else (),
+                          values=("Shrink", r.status, human(r.saved) if r.saved > 0 else "", r.detail))
+        self.last_report = self._autosave_report()
+        has_q = bool(self.manifest) and self.v["dup_action"].get() != "delete" and not dry
+        for b, on in ((self.b_quar, has_q), (self.b_undo, has_q), (self.b_report, bool(self.last_report))):
+            b.config(state="normal" if on else "disabled")
+        if dry and not self.res_foot.has(self.b_real):
+            self.res_foot.add(self.b_real, right=True)
+        elif not dry and self.res_foot.has(self.b_real):
+            self.res_foot.remove(self.b_real)
+        self._update_review()
+        self.show("results")
+        if self.errors:
+            messagebox.showwarning(APP, "\n".join(self.errors[:5]))
+
+    # ------------------------------------------------------------------ restore
+    def _restore(self, manifest=None):
+        if self.activity:
+            return
+        if not manifest:
+            manifest = filedialog.askopenfilename(
+                title="Choose the manifest.csv inside a quarantine run folder",
+                initialdir=self.v["quarantine"].get() or None, filetypes=[("Manifest", "manifest.csv"), ("CSV", "*.csv")])
+            if not manifest:
+                return
+        if not messagebox.askyesno(APP, f"Put the files listed in\n{manifest}\nback where they came from "
+                                        f"(and remove any shortcuts left in their place)?"):
+            return
+        self._busy("restore", "Restoring")
+        self._start_worker(worker.restore, (manifest, self.q, self.cancel))
+
+    # ------------------------------------------------------------------ queue
+    def _poll(self):
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                kind = msg[0]
+                if kind == "progress":
+                    label, i, n, path = msg[1:]
+                    self.busy_title.config(text=label)
+                    if n:
+                        if str(self.busy_prog.cget("mode")) != "determinate":
+                            self.busy_prog.stop()
+                            self.busy_prog.config(mode="determinate")
+                        self.busy_prog.config(maximum=n, value=i)
+                        self.busy_status.config(text=f"{i:,} of {n:,}  ·  {self._rel(path)}"[:140])
+                        self.busy_line = (f"{label}… {i}/{n}", self.busy_line[1])
+                    else:
+                        if str(self.busy_prog.cget("mode")) != "indeterminate":
+                            self.busy_prog.config(mode="indeterminate")
+                            self.busy_prog.start(12)
+                        self.busy_status.config(text="")
+                        self.busy_line = (f"{label}…", self.busy_line[1])
+                elif kind == "step":
+                    path, n, total, s = msg[1:]
+                    self.busy_status.config(text=f"{n:,} of {total:,}  ·  {self._rel(path)}  ·  {s}"[:140])
+                elif kind == "found":
+                    self.found = (msg[1], msg[2], msg[3] if len(msg) > 3 else {})
+                elif kind == "analysed":
+                    a = msg[1]
+                    d = {"a": a, "sel": a.potential in ("High", "Medium"), "r": None}
+                    iid = self.st.insert("", "end", values=())
+                    self.rows[iid] = d
+                    self._refresh_row(iid)
+                elif kind == "dupgroups":
+                    self.groups = msg[1]
+                elif kind == "dupresults":
+                    self.dup_results, self.manifest = msg[1], msg[2]
+                    freed = sum(r.size for r in self.dup_results if r.status in ("Quarantined", "Deleted", "Would remove"))
+                    self.busy_line = (self.busy_line[0], f"Duplicates: {human(freed)}")
+                elif kind == "result":
+                    iid, r = msg[1], msg[2]
+                    self.rows[iid]["r"] = r
+                    saved = sum(d["r"].saved for d in self.rows.values() if d.get("r") and
+                                d["r"].status in ("Saved", "Dry run"))
+                    self.busy_line = (self.busy_line[0], f"Shrunk: {human(saved)}")
+                elif kind == "restored":
+                    restored, skipped, msgs = msg[1:]
+                    self._restore_result = (restored, skipped, msgs)
+                elif kind == "error":
+                    self.errors.append(msg[1])
+                elif kind in ("scandone", "rundone", "restoredone"):
+                    self.worker = None
+                    if self._closing:
+                        self.destroy()
+                        return
+                    if kind == "scandone":
+                        self._scan_finished()
+                    elif kind == "rundone":
+                        self._run_finished()
+                    else:
+                        self._idle()
+                        self.show("scan" if not self.scanned else "review")
+                        r = getattr(self, "_restore_result", (0, 0, []))
+                        messagebox.showinfo(APP, f"Restored {r[0]} file(s)." + (
+                            f"\n{r[1]} not restored:\n" + "\n".join(r[2][:8]) if r[1] else "") +
+                            ("\n\n" + "\n".join(self.errors) if self.errors else ""))
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                path, im = self._thumb_q.get_nowait()
+                if im is not None:
+                    from PIL import ImageTk
+                    self._thumbs[path] = ImageTk.PhotoImage(im)
+                else:
+                    self._thumbs[path] = None
+                self._show_thumb(path)
+        except queue.Empty:
+            pass
+        if self.worker is not None and not self.worker.is_alive():
+            self._dead_polls += 1
+            if self._dead_polls > 6:
+                code = self.worker.exitcode
+                self.worker = None
+                self._idle()
+                if self._closing:
+                    self.destroy()
+                    return
+                messagebox.showerror(APP, f"The background worker stopped unexpectedly (exit code {code}).")
+                self.show("review" if self.scanned else "scan")
+        self.after(120, self._poll)
+
+    # ------------------------------------------------------------------ reports
+    def _report_rows(self):
+        out = []
+        for r in self.dup_results:
+            out.append({"path": r.path, "suggestion": "Duplicate", "status": r.status, "original_bytes": r.size,
+                        "saved_bytes": r.size if r.status in ("Quarantined", "Deleted", "Would remove") else "",
+                        "detail": r.detail + (f" -> {r.dest}" if r.dest else "")})
+        for d in self.rows.values():
+            a, r = d["a"], d.get("r")
+            out.append({"path": a.path, "type": a.type_label, "pages": a.pages, "flags": a.flags, "suggestion": a.suggestion,
+                        "status": r.status if r else ("Duplicate - removed first" if self.dup_sel.get(a.path) else ""),
+                        "original_bytes": a.size, "new_bytes": r.new if r and r.new else "",
+                        "saved_bytes": r.saved if r else "", "saved_pct": f"{r.saved_pct:.1f}" if r else "",
+                        "detail": r.detail if r else a.error, "finished": r.finished if r else ""})
+        return out
+
+    def _autosave_report(self):
+        try:
+            kind = "preview" if self.run_dry else "applied"
+            p = os.path.join(engine.reports_dir(), f"share_space_saver_{self.run_started}_{kind}.csv")
+            engine.write_report(p, self._report_rows())
+            return p
+        except OSError:
+            return ""
+
+    def _export(self):
+        p = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                                         initialfile=f"share_space_saver_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+        if not p:
+            return
+        engine.write_report(p, self._report_rows())
+        if self.groups:
+            dp = os.path.splitext(p)[0] + "_duplicates.csv"
+            import csv
+            with open(dp, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["group", "action", "match", "confidence", "path", "size", "date_modified", "reason"])
+                for g in self.groups:
+                    rel = g.relations()
+                    for m in g.members:
+                        t, c, why = rel.get(m.path, ("", 0, ""))
+                        act = "keep" if m.path == g.keeper else ("remove" if self.dup_sel.get(m.path) else "leave")
+                        w.writerow([g.gid, act, "" if act == "keep" else dupes.TIER_LABEL.get(t, t),
+                                    "" if act == "keep" else c, m.path, m.size, fmt_time(m.mtime_ns),
+                                    "" if act == "keep" else why])
+        messagebox.showinfo(APP, f"Saved {p}" + ("\nand the duplicate list next to it." if self.groups else ""))
+
+    # ------------------------------------------------------------------ closing
+    # ------------------------------------------------------------------ updates
+    def _check_updates(self, manual: bool = False):
+        """Ask GitHub on a background thread; the answer is picked up by _update_ready."""
+        if manual:
+            self.ver_btn.config(text="Checking…")
+        result: list = []
+        t = threading.Thread(target=lambda: result.append(updater.check()), daemon=True)
+        t.start()
+
+        def wait():
+            if t.is_alive():
+                self.after(200, wait)
+                return
+            self.ver_btn.config(text=f"v{VERSION}")
+            self._update_ready(result[0] if result else None, manual)
+        self.after(200, wait)
+
+    def _update_ready(self, info, manual):
+        if info is None:
+            if manual:
+                messagebox.showinfo(APP, f"You have the latest version ({VERSION}).\n\n"
+                                         "(Or GitHub couldn't be reached - check the internet connection.)")
+            return
+        if not manual and info["version"] == self.v["skip_version"].get():
+            return
+        if self.activity:                      # never interrupt a scan or a run; ask again later
+            self.after(30_000, lambda: self._update_ready(info, manual))
+            return
+        self.ver_btn.config(text=f"v{VERSION} · update available", foreground=ACCENT)
+        UpdateDialog(self, info)
+
+    def _on_close(self):
+        if self.worker is not None and self.worker.is_alive():
+            if not messagebox.askyesno(APP, "Work is still in progress.\n\nStop after the current file has been "
+                                            "finished safely, then close?"):
+                return
+            self._closing = True
+            self.cancel.set()
+            self.busy_stop.config(state="disabled", text="Finishing the current file, then closing…")
+            return
+        self._save_settings()
+        self._thumb_pool.shutdown(wait=False, cancel_futures=True)
+        self.destroy()
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()  # required for worker processes in the packaged exe
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        # own taskbar identity, so Windows shows our icon rather than Python's
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ShareSpaceSaver.App")
+    except Exception:
+        pass
+    App().mainloop()

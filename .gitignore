@@ -1,0 +1,17 @@
+# built exes are published as GitHub Release files, not committed
+dist/*.exe
+dist/*.exe.old
+dist/*.exe.new
+# your own data next to the exes
+dist/reports/
+dist/settings.json
+reports/
+settings.json
+*.jsonl
+*.log
+# build output
+build/
+*.spec
+__pycache__/
+*.pyc
+.venv/
