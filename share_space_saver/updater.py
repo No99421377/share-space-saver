@@ -74,13 +74,15 @@ def check(timeout: float = 6.0):
 
 
 def cleanup_old():
-    """Delete the *.old exes a previous update left behind (they were still running then)."""
+    """Delete the *.old exes a previous update left behind (they were still running then), and any
+    *.new left by a download that was cut off (app closed, PC shut down)."""
     d = exe_dir()
     for name in ASSETS:
-        try:
-            os.remove(os.path.join(d, name + ".old"))
-        except OSError:
-            pass
+        for ext in (".old", ".new"):
+            try:
+                os.remove(os.path.join(d, name + ext))
+            except OSError:
+                pass
 
 
 def can_write_here() -> bool:

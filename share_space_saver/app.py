@@ -107,7 +107,8 @@ class UpdateDialog(tk.Toplevel):
         ttk.Label(box, text=f"Version {info['version']} is available", font=("Segoe UI Semibold", 14)).pack(anchor="w")
         ttk.Label(box, text=f"You have version {VERSION}.", foreground=MUTED).pack(anchor="w", pady=(2, 10))
         notes = info["notes"] or "No release notes."
-        txt = tk.Text(box, width=64, height=min(14, max(4, notes.count("\n") + 2)), wrap="word", relief="flat",
+        lines = sum(max(1, -(-len(ln) // 60)) for ln in notes.split("\n"))     # allow for word-wrapping
+        txt = tk.Text(box, width=64, height=min(16, max(4, lines + 1)), wrap="word", relief="flat",
                       font=("Segoe UI", 10), padx=8, pady=6)
         txt.insert("1.0", notes)
         txt.config(state="disabled")
@@ -135,8 +136,10 @@ class UpdateDialog(tk.Toplevel):
         x = app.winfo_rootx() + (app.winfo_width() - self.winfo_width()) // 2
         y = app.winfo_rooty() + (app.winfo_height() - self.winfo_height()) // 3
         self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self.bind("<Return>", lambda e: self.go.instate(["!disabled"]) and self.go.invoke())
+        self.bind("<Escape>", lambda e: self.later.instate(["!disabled"]) and self.destroy())
         self.grab_set()
-        self.focus_set()
+        self.focus_force()
 
     def _page(self):
         os.startfile(self.info["url"])
