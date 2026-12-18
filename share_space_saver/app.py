@@ -1077,9 +1077,17 @@ class App(tk.Tk):
         g, p = info[1], info[2]
         if p == g.keeper:
             return
-        g.keeper = p
+        old, g.keeper = g.keeper, p
         self._auto_ticks(g)
-        self._refresh_group(g, select=f"m{g.gid}_0")
+        self._just_kept = (g.gid, p, old)
+        # stay on the copy that was kept before, so the panel compares new keeper vs. old one
+        self._refresh_group(g)
+        old_iid = next((i for i, x in self._dup_iids.items() if x[0] == "m" and x[2] == old), None)
+        if old_iid:
+            self.dt.selection_set(old_iid)
+            self.dt.focus(old_iid)
+            self.dt.see(old_iid)
+        self._dup_selected()
 
     def _dup_selected(self):
         info = self._sel_info()
@@ -1106,6 +1114,10 @@ class App(tk.Tk):
                 warn = ("\n⚠ The copies in this group have different folder permissions - some people may be able "
                         "to open one copy but not the other.")
             self.pv_reason.config(text=f"{dupes.TIER_LABEL.get(tier, tier)} · {conf}% sure\n{reason}{warn}")
+        jk = getattr(self, "_just_kept", None)
+        if jk and jk[0] == g.gid and jk[1] == g.keeper and jk[2] == p:
+            self.pv_reason.config(text=f"✓ Now keeping {self._rel(g.keeper)} - this copy will be removed if ticked\n"
+                                       + self.pv_reason.cget("text"))
         self.pv_keep.config(state="normal" if info[0] == "m" and p != g.keeper else "disabled")
 
     def _thumb(self, path):

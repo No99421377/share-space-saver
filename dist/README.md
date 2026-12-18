@@ -1,4 +1,4 @@
-# Share Space Saver 3.1.1
+# Share Space Saver 3.1.2
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
