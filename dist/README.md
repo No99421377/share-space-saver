@@ -1,4 +1,4 @@
-# Share Space Saver 3.2
+# Share Space Saver 3.2.1
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -209,6 +209,8 @@ The latest version is always at **https://github.com/No99421377/share-space-save
 
 ## Large shares and speed
 - **Several files at a time.** The scan, the duplicate check and the run work on several files at once in separate worker processes (see *Work on ___ files at a time* on the Scan page, or `--workers`). In testing, 6 workers fingerprinted files about 3× faster and shrank them about 5× faster than one. Over a network share, the share or the network becomes the limit at some point: if more workers stop helping, use fewer. Workers run at below-normal priority, so the server stays responsive.
+- **Folder links are never followed.** Junctions and symbolic links (copied user profiles are full of them, such as `Application Data` pointing back at its own folder) are skipped, so no folder is scanned twice and a file is never matched against itself. The Review page and the command-line log say how many were skipped.
+- **Progress shows the files being worked on**, and if nothing finishes for 30 seconds the window says it is still working: the biggest files are done first and can take several minutes each.
 - **Nothing is lost if a scan stops.** Fingerprints are saved as they are made, so the next scan only does the files that are left.
 - **If one file crashes a worker** (a badly damaged file can do that), the other files in progress are retried one at a time, and only the file that crashes it is reported as an error.
 - **Hundreds of thousands of files** work, but take time and memory: the first scan of 500,000 files can take many hours, and the scan may use a few GB of RAM. Later scans are much faster. Scanning one top-level folder at a time keeps each scan shorter, but duplicates are only found within each scan.

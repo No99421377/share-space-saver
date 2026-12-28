@@ -55,12 +55,14 @@ class WorkerCrashed(Exception):
     pass
 
 
-def run(fn, items, workers: int, cancel=None, ahead: int = 3, inline: bool = True):
+def run(fn, items, workers: int, cancel=None, ahead: int = 3, inline: bool = True, started=None):
     """Yield (item, result) for every item; result is the exception instance if fn raised.
 
     Ctrl+C sets `cancel` (the workers finish or abandon their file safely) and the results of
     files already in progress are still yielded. inline=False uses a worker process even for
-    workers=1, so Ctrl+C can never land in the middle of a file."""
+    workers=1, so Ctrl+C can never land in the middle of a file. started(item) is called as each
+    item is handed to a worker, so the window can show what is being worked on."""
+    started = started or (lambda it: None)
     global _cancel
     workers = max(1, int(workers or 1))
     if workers == 1 and inline:
@@ -68,6 +70,7 @@ def run(fn, items, workers: int, cancel=None, ahead: int = 3, inline: bool = Tru
         for it in items:
             if cancel is not None and cancel.is_set():
                 return
+            started(it)
             try:
                 yield it, fn(it)
             except Exception as e:  # noqa: BLE001
@@ -95,6 +98,7 @@ def run(fn, items, workers: int, cancel=None, ahead: int = 3, inline: bool = Tru
                 it = suspects.pop(0)
                 if stopping():
                     continue
+                started(it)
                 try:
                     res = pool.submit(fn, it).result()
                 except BrokenProcessPool:
@@ -117,6 +121,7 @@ def run(fn, items, workers: int, cancel=None, ahead: int = 3, inline: bool = Tru
                     exhausted = True
                     break
                 pending[pool.submit(fn, it)] = it
+                started(it)
             if not pending:
                 if suspects:
                     continue

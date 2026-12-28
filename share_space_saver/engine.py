@@ -716,19 +716,51 @@ def suggested_quarantine(scan_root: str) -> str:
     return os.path.join(os.path.abspath(scan_root), "Share Space Saver quarantine")
 
 
-def find_files(root: str, recurse: bool, min_bytes: int, cancel=None, exclude=(), types=("pdf",)):
-    """Yield paths of the selected types under root. `exclude`: folders to skip (e.g. backup/quarantine)."""
+_LINK_TAGS = (0xA0000003, 0xA000000C)   # junction (mount point), symbolic link
+
+
+def is_folder_link(e) -> bool:
+    """A junction or symbolic link to a folder. Copied user profiles have junctions such as
+    'Application Data' that point back at their own parent folder: following them lists the same
+    files again and again, and makes the same file look like its own duplicate. OneDrive and other
+    cloud placeholders are reparse points too, but not links, so they are still scanned."""
+    try:
+        if e.is_symlink() or e.is_junction():
+            return True
+        st = e.stat(follow_symlinks=False)
+        return bool(getattr(st, "st_file_attributes", 0) & 0x400) and getattr(st, "st_reparse_tag", 0) in _LINK_TAGS
+    except OSError:
+        return False
+
+
+def find_files(root: str, recurse: bool, min_bytes: int, cancel=None, exclude=(), types=("pdf",), links=None):
+    """Yield paths of the selected types under root. `exclude`: folders to skip (e.g. backup/quarantine).
+    Folder links (junctions, symbolic links) are never followed; their paths are appended to `links`."""
     skip = {os.path.normcase(os.path.abspath(x)) for x in exclude if x}
+    seen = set()                 # (device, folder id): a loop the link check can't see is still caught
     stack = [root]
     while stack:
         d = stack.pop()
         if cancel is not None and cancel.is_set():
             return
         try:
+            st = os.stat(d)
+            if st.st_ino:
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+        except OSError:
+            pass
+        try:
             with os.scandir(d) as it:
                 for e in it:
                     try:
                         if e.is_dir(follow_symlinks=False):
+                            if is_folder_link(e):
+                                if links is not None:
+                                    links.append(e.path)
+                                continue
                             if recurse and os.path.normcase(os.path.abspath(e.path)) not in skip \
                                     and not e.name.startswith(QUARANTINE_PREFIXES):
                                 stack.append(e.path)

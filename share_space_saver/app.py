@@ -892,6 +892,7 @@ class App(tk.Tk):
                                  foreground=MUTED)
         self.busy_preview = preview
         self.busy_status.config(text="")
+        self._last_prog = time.monotonic()
         self.busy_line = ("", "")
         self.busy_prog.config(mode="indeterminate", value=0)
         self.busy_prog.start(12)
@@ -1313,7 +1314,9 @@ class App(tk.Tk):
         n, size = self.found[:2]
         kinds = self.found[2] if len(self.found) > 2 else {}
         split = " · ".join(f"{kinds[k]:,} {w}" for k, w in (("pdf", "PDFs"), ("pictures", "pictures"), ("office", "Word/Excel")) if kinds.get(k))
-        self.t_found.set(f"{n:,}", f"{split + ' · ' if split else ''}{human(size)} in total")
+        nl = kinds.get("n_links", 0)
+        self.t_found.set(f"{n:,}", f"{split + ' · ' if split else ''}{human(size)} in total"
+                                   f"{f' · {nl:,} folder link(s) skipped' if nl else ''}")
         if self.groups:
             sure = sum(1 for g in self.groups if g.tier in dupes.AUTO_TIERS)
             n_d, b_d = self._dup_plan_size()
@@ -1515,6 +1518,26 @@ class App(tk.Tk):
         self._start_worker(worker.restore, (manifest, self.q, self.cancel))
 
     # ------------------------------------------------------------------ queue
+    def _quiet_note(self):
+        """After a long quiet spell, say the work is still going (big files can take minutes each)."""
+        if self.worker is None or not self.worker.is_alive():
+            return
+        quiet = time.monotonic() - getattr(self, "_last_prog", time.monotonic())
+        try:
+            text = self.busy_status.cget("text")
+        except tk.TclError:
+            return
+        base = text.split("\n⏳")[0]
+        if quiet < 30:
+            if base != text:
+                self.busy_status.config(text=base)
+            return
+        m = int(quiet // 60)
+        note = (f"\n⏳ Still working - {f'{m} min' if m else 'over 30 s'} on the current file(s). "
+                f"Large files can take several minutes each.")
+        if text != base + note:
+            self.busy_status.config(text=base + note)
+
     def _poll(self):
         try:
             while True:
@@ -1522,6 +1545,7 @@ class App(tk.Tk):
                 kind = msg[0]
                 if kind == "progress":
                     label, i, n, path = msg[1:]
+                    self._last_prog = time.monotonic()
                     self.busy_title.config(text=label)
                     if n:
                         if str(self.busy_prog.cget("mode")) != "determinate":
@@ -1595,6 +1619,7 @@ class App(tk.Tk):
                 self._show_thumb(path)
         except queue.Empty:
             pass
+        self._quiet_note()
         if self.worker is not None and not self.worker.is_alive():
             self._dead_polls += 1
             if self._dead_polls > 6:

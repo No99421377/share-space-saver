@@ -203,8 +203,15 @@ def collect(args, log) -> list[str]:
     log(f"Finding {' and '.join(TYPE_WORD[t] for t in args.types)} in {args.folder} (min {args.min_mb:g} MB"
         f"{', no subfolders' if args.no_recurse else ''})")
     exclude = list(getattr(args, "exclude", []) or []) + [getattr(args, "backup", None), getattr(args, "quarantine", None)]
+    links: list = []
     files = list(engine.find_files(args.folder, not args.no_recurse, int(args.min_mb * 1048576), exclude=exclude,
-                                   types=args.types))
+                                   types=args.types, links=links))
+    if links:
+        log(f"Skipped {len(links)} folder link(s) (junctions / symbolic links), so no folder is scanned twice:")
+        for x in links[:20]:
+            log(f"  {x}")
+        if len(links) > 20:
+            log(f"  ... and {len(links) - 20} more")
 
     def size(p):
         try:

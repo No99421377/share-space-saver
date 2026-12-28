@@ -38,8 +38,8 @@ def scan(root: str, recurse: bool, min_bytes: int, tasks: dict, exclude: list, q
         types = tuple(tasks.get("types") or ("pdf",))
         workers = int(tasks.get("workers") or 1)
         q.put(("progress", "Looking for files", 0, 0, ""))
-        files = []
-        for p in engine.find_files(root, recurse, min_bytes, cancel, exclude, types):
+        files, links = [], []
+        for p in engine.find_files(root, recurse, min_bytes, cancel, exclude, types, links):
             files.append(p)
             if len(files) % 200 == 0:
                 q.put(("progress", f"Looking for files ({len(files)} so far)", 0, 0, ""))
@@ -53,13 +53,18 @@ def scan(root: str, recurse: bool, min_bytes: int, tasks: dict, exclude: list, q
         n_pdf = sum(1 for p in files if p.lower().endswith(".pdf"))
         n_off = sum(1 for p in files if office.kind_of(p))
         q.put(("found", len(files), sum(map(size, files)),
-               {"pdf": n_pdf, "pictures": len(files) - n_pdf - n_off, "office": n_off}))
+               {"pdf": n_pdf, "pictures": len(files) - n_pdf - n_off, "office": n_off, "links": links[:200],
+                "n_links": len(links)}))
 
         if tasks.get("shrink"):
             todo = [p for p in files if p.lower().endswith(".pdf") or pictures.can_shrink(p)]
             max_px = int(tasks.get("max_px") or 0)
             jobs = [(p, max_px) for p in todo]
-            for i, ((p, _), a) in enumerate(parallel.run(_analyse_task, jobs, workers, cancel), 1):
+            done = [0]
+            q.put(("progress", "Checking what can be shrunk", 0, len(todo), todo[0] if todo else ""))
+            started = lambda j: q.put(("progress", "Checking what can be shrunk", done[0], len(todo), j[0]))
+            for i, ((p, _), a) in enumerate(parallel.run(_analyse_task, jobs, workers, cancel, started=started), 1):
+                done[0] = i
                 if isinstance(a, engine.Cancelled) or cancel.is_set():
                     raise engine.Cancelled()
                 if isinstance(a, Exception):
@@ -116,7 +121,10 @@ def run(plan: dict, q, cancel):
         if shrink:
             q.put(("progress", label, 0, len(shrink), shrink[0][1]))
         jobs = [(p, opts) for _, p in shrink]
-        for n, ((path, _), r) in enumerate(parallel.run(_shrink_task, jobs, workers, cancel), 1):
+        done = [0]
+        started = lambda j: q.put(("progress", label, done[0], len(shrink), j[0]))
+        for n, ((path, _), r) in enumerate(parallel.run(_shrink_task, jobs, workers, cancel, started=started), 1):
+            done[0] = n
             if isinstance(r, Exception):
                 r = engine.Result(path=path, status="Error", detail=f"{type(r).__name__}: {r}"[:300],
                                   original=os.path.getsize(path) if os.path.exists(path) else 0)

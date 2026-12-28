@@ -475,8 +475,10 @@ def _content_task(job):
 def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache: Optional[FingerprintCache] = None,
                     workers: int = 1):
     """Fingerprint every file, doing expensive work only where it can matter, on `workers` processes."""
-    cache = cache or FingerprintCache()
     prog = progress or (lambda *a: None)
+    if cache is None:
+        prog("Loading remembered fingerprints", 0, 0, "")
+        cache = FingerprintCache()
     fps: dict[str, Fingerprint] = {}
     finished = False
 
@@ -488,8 +490,10 @@ def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache
         n = len(paths)
         done = 0
         jobs = []
-        for p in paths:                       # what the cache already knows needs no worker
+        for k, p in enumerate(paths, 1):      # what the cache already knows needs no worker
             _cancelled(cancel)
+            if k % 200 == 0 or k == 1:
+                prog("Getting ready to compare (checking remembered fingerprints)", k, len(paths), p)
             try:
                 st = os.stat(p)
             except OSError:
@@ -499,11 +503,11 @@ def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache
             if fp is not None and (fp.visual_done or not visual or fp.error):
                 fps[p] = fp
                 done += 1
-                if done % 500 == 0:
-                    prog("Fingerprinting (remembered)", done, n, p)
             else:
                 jobs.append((p, visual, asdict(fp) if fp is not None else None))
-        for (p, _, _), res in parallel.run(_fp_task, jobs, workers, cancel):
+        prog("Fingerprinting", done, n, jobs[0][0] if jobs else "")
+        for (p, _, _), res in parallel.run(_fp_task, jobs, workers, cancel,
+                                           started=lambda j: prog("Fingerprinting", done, n, j[0])):
             stop_if_cancelled(res)
             if isinstance(res, Exception):
                 try:
@@ -523,7 +527,9 @@ def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache
         for fp in fps.values():
             by_size.setdefault(fp.size, []).append(fp)
         todo = {fp.path: fp for g in by_size.values() if len(g) > 1 for fp in g if not fp.sha256}
-        for k, (p, res) in enumerate(parallel.run(_sha_task, list(todo), workers, cancel), 1):
+        k = 0
+        for k, (p, res) in enumerate(parallel.run(_sha_task, list(todo), workers, cancel,
+                                                  started=lambda q: prog("Comparing identical sizes", k, len(todo), q)), 1):
             stop_if_cancelled(res)
             prog("Comparing identical sizes", k, len(todo), p)
             if isinstance(res, str):
@@ -538,7 +544,9 @@ def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache
                 by_quick.setdefault(fp.quick, []).append(fp)
         todo = {fp.path: fp for g in by_quick.values() if len(g) > 1 for fp in g if not fp.content}
         jobs = [(p, fp.kind) for p, fp in todo.items()]
-        for k, ((p, kind), res) in enumerate(parallel.run(_content_task, jobs, workers, cancel), 1):
+        k = 0
+        for k, ((p, kind), res) in enumerate(parallel.run(_content_task, jobs, workers, cancel,
+                                                          started=lambda j: prog("Comparing content", k, len(todo), j[0])), 1):
             stop_if_cancelled(res)
             prog("Comparing page content" if kind == "pdf" else "Comparing document content"
                  if office.is_office(kind) else "Comparing pixels", k, len(todo), p)
