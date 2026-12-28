@@ -97,6 +97,22 @@ def scan(root: str, recurse: bool, min_bytes: int, tasks: dict, exclude: list, q
         q.put(("scandone",))
 
 
+def project_sync(dest: str, preview: bool, allow_mass_remove: bool, q, cancel):
+    """One sync of a project (see project.py), reporting progress like a scan."""
+    import project
+    s = None
+    try:
+        pj = project.Project.load(dest)
+
+        def prog(label, i, n, path):
+            q.put(("progress", label, i, n, path))
+        s = project.sync(pj, preview, cancel, prog, allow_mass_remove)
+    except Exception as e:  # noqa: BLE001
+        q.put(("error", f"{type(e).__name__}: {e}"))
+    finally:
+        q.put(("projectdone", s))
+
+
 def run(plan: dict, q, cancel):
     """plan keys: dup_jobs, dup_action, quarantine, scan_root, dry_run, shrink_jobs [(iid, path)], opts"""
     removed = set()

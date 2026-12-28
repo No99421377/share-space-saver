@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 "changing their content, metadata or Date modified. Nothing is changed unless you "
                                 "pass --apply.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 2)[2])
-    sub = p.add_subparsers(dest="cmd", required=True, metavar="{scan,dupes,run,restore}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{scan,dupes,run,restore,project}")
 
     def common(sp):
         sp.add_argument("folder", help="folder or \\\\server\\share path to process")
@@ -93,6 +93,33 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("update", help="check GitHub for a newer version and install it next to this exe")
     u.add_argument("--check", action="store_true", help="only report whether a newer version exists (exit 10 if so)")
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+
+    pr = sub.add_parser("project", help="copy a share to a new place, smaller, and keep it in step (see README)")
+    psub = pr.add_subparsers(dest="pcmd", required=True, metavar="{create,sync,status}")
+    pc = psub.add_parser("create", help="set up a project: source and destination folders and options")
+    pc.add_argument("source", help="folder to copy from (only ever read)")
+    pc.add_argument("dest", help="folder to copy to (the project is saved in it)")
+    pc.add_argument("--mode", choices=["lossless", "auto", "visual", "off"], default="lossless",
+                    help="how to shrink PDFs and pictures (default lossless; off = copy unchanged)")
+    pc.add_argument("--max-px", type=int, default=0, metavar="N", help="also scale pictures down to N px (off)")
+    pc.add_argument("--min-mb", type=float, default=1.0, help="smaller files are copied as they are (default 1)")
+    pc.add_argument("--keep-duplicates", action="store_true", help="copy duplicates too (default: leave them out)")
+    pc.add_argument("--keep", choices=list(dupes.KEEP_RULES)[:4], default="oldest", help="which copy to keep")
+    pc.add_argument("--no-acl", action="store_true", help="don't copy permissions and owner")
+    pc.add_argument("--no-mirror", action="store_true",
+                    help="never remove files from the destination when they are deleted from the source")
+    pc.add_argument("--workers", type=int, default=0, metavar="N", help="files at a time (default automatic)")
+    pc.add_argument("--min-saving", type=float, default=5.0, help="only keep a shrunk copy if it saves this %%")
+    ps = psub.add_parser("sync", help="copy what is new or changed (the first sync copies everything)")
+    ps.add_argument("project", help="the project's destination folder (or its project.json)")
+    ps.add_argument("--preview", action="store_true", help="only report what a sync would do")
+    ps.add_argument("--allow-mass-remove", action="store_true",
+                    help="remove files deleted from the source even when it is more than 10%% of the destination")
+    ps.add_argument("--max-minutes", type=float, default=0, help="stop handing out files after N minutes")
+    ps.add_argument("--workers", type=int, default=0, metavar="N", help="files at a time (default: the project's)")
+    ps.add_argument("--log", help="log file path (default: the project's reports folder)")
+    pst = psub.add_parser("status", help="show the project's settings and past syncs")
+    pst.add_argument("project", help="the project's destination folder (or its project.json)")
 
     rs = sub.add_parser("restore", help="put quarantined duplicates back, using a manifest.csv")
     rs.add_argument("manifest", help="path to a quarantine run's manifest.csv")
@@ -468,6 +495,73 @@ def cmd_run(args, log, report) -> int:
     return 1 if errors else 0
 
 
+def cmd_project(args, stamp) -> int:
+    import project
+    if args.pcmd == "create":
+        dest = os.path.abspath(args.dest.strip('"'))
+        if project.exists(dest):
+            print(f"A project already exists in {dest}. Use: {PROG} project sync \"{dest}\"")
+            return 2
+        pj = project.Project(source=os.path.abspath(args.source.strip('"')), dest=dest, mode=args.mode,
+                             max_px=max(args.max_px, 0), min_mb=args.min_mb, dedupe=not args.keep_duplicates,
+                             keep=args.keep, acl=not args.no_acl, mirror=not args.no_mirror, workers=args.workers,
+                             min_saving=args.min_saving, created=time.strftime("%Y-%m-%d %H:%M"))
+        err = pj.check()
+        if err:
+            print("ERROR:", err)
+            return 2
+        os.makedirs(dest, exist_ok=True)
+        pj.save()
+        print(f"Project created: {pj.file}\nRun it with: {PROG} project sync \"{dest}\"  (add --preview to see "
+              f"what it would do first)")
+        return 0
+    try:
+        pj = project.Project.load(args.project.strip('"'))
+    except (OSError, ValueError) as e:
+        print(f"ERROR: no project found at {args.project}: {e}")
+        return 2
+    if args.pcmd == "status":
+        print(json.dumps({k: v for k, v in pj.__dict__.items() if k != "runs"}, indent=2))
+        for r in pj.runs[-10:]:
+            print(f"{r['when']}: {r['copied'] + r['shrunk']:,} copied ({r['shrunk']:,} shrunk, saved "
+                  f"{human(r['saved'])}), {r['left_out']:,} duplicates left out, {r['removed']:,} removed, "
+                  f"{r['errors']:,} errors{'  [' + r['stopped'] + ']' if r['stopped'] else ''}")
+        return 0
+    if args.workers:
+        pj.workers = args.workers
+    os.makedirs(os.path.join(pj.folder, "reports"), exist_ok=True)
+    log = Log(args.log or os.path.join(pj.folder, "reports", f"{'preview' if args.preview else 'sync'}_{stamp}.log"))
+    log(f"{PROG} {VERSION} project sync {pj.source} -> {pj.dest}{'  (PREVIEW - nothing is written)' if args.preview else ''}")
+    log(f"Shrink: {pj.mode}{f', pictures over {pj.max_px} px scaled' if pj.max_px else ''}; duplicates: "
+        f"{'left out' if pj.dedupe else 'copied'}; permissions: {'copied' if pj.acl else 'not copied'}; "
+        f"deleted files: {'removed (recoverable)' if pj.mirror else 'kept'}; workers: "
+        f"{pj.workers or parallel.default_workers()}")
+    last = [0.0]
+
+    def prog(label, i, n, path):
+        now = time.monotonic()
+        if now - last[0] > 30 or (n and i == n):
+            last[0] = now
+            log(f"  {label}: {i:,}/{n:,}" if n else f"  {label}")
+    cancel = multiprocessing.get_context("spawn").Event()
+    try:
+        s = project.sync(pj, args.preview, cancel, prog, args.allow_mass_remove, args.max_minutes)
+    except KeyboardInterrupt:
+        log("Stopped by Ctrl+C. Sync again to carry on.")
+        return 4
+    except RuntimeError as e:
+        log(f"ERROR: {e}")
+        return 2
+    for line in project.summary_text(s):
+        log(line)
+    log(f"Report: {s['report']}")
+    if s.get("stopped"):
+        return 4
+    if s.get("held_back") and s.get("to_remove"):
+        return 5
+    return 1 if s["errors"] else 0
+
+
 def cmd_update(args) -> int:
     """0 = up to date (or updated), 10 = --check found a newer version, 1 = couldn't update."""
     updater.cleanup_old()
@@ -505,6 +599,8 @@ def main(argv=None) -> int:
     except SystemExit as e:
         return 0 if e.code == 0 else 2
     stamp = time.strftime("%Y%m%d_%H%M%S")
+    if args.cmd == "project":
+        return cmd_project(args, stamp)
     if args.cmd == "update":
         return cmd_update(args)
     if args.cmd == "restore":

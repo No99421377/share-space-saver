@@ -39,7 +39,7 @@ DEFAULTS = dict(folder="", recurse=True, min_mb="0", do_pdf=True, do_pics=True, 
                 do_dupes=True, do_shrink=True, visual=True,
                 keep_rule="oldest", keep_folder="", dup_action="quarantine", quarantine="",
                 mode="lossless", target_dpi="300", over_dpi="450", quality="85", gray=True,
-                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="", workers="Automatic")
+                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="", workers="Automatic", last_project="")
 
 FILTERS = {"All matches": None, "Sure matches (Exact, Same content)": ("exact", "content"),
            "Looks the same": ("visual",), "Possible": ("possible",)}
@@ -340,6 +340,7 @@ class App(tk.Tk):
         self.ver_btn = ttk.Label(tools, text=f"v{VERSION}", foreground=MUTED, cursor="hand2")
         self.ver_btn.pack(side="left", padx=(0, 12))
         self.ver_btn.bind("<Button-1>", lambda e: self._check_updates(manual=True))
+        ttk.Button(tools, text="Copy to a new location…", command=self._open_project_page).pack(side="left", padx=(0, 8))
         ttk.Button(tools, text="Undo a duplicate clean-up…", command=self._restore).pack(side="left", padx=(0, 8))
         ttk.Button(tools, text="◐", width=3, command=self._toggle_theme).pack(side="left")
         head.add(tools, right=True)
@@ -355,6 +356,7 @@ class App(tk.Tk):
             "run": self._build_run(self.body),
             "results": self._build_results(self.body),
             "busy": self._build_busy(self.body),
+            "project": self._build_project(self.body),
         }
         # pages are shown with place() and hidden with place_forget(): a hidden page is unmapped, so it
         # costs nothing on resize (grid_remove/grid occasionally left the new page unmapped)
@@ -397,6 +399,8 @@ class App(tk.Tk):
     def _update_stepper(self):
         cur = getattr(self, "current", "scan")
         cur = {"results": "run", "busy": {"scan": "scan", "run": "run"}.get(self.activity, "run")}.get(cur, cur)
+        if cur == "project" or self.activity == "project":
+            cur = ""
         for k, lb in self.steps.items():
             enabled = k == "scan" or self.scanned
             lb.configure(style="StepOn.TLabel" if k == cur else "Step.TLabel",
@@ -424,6 +428,271 @@ class App(tk.Tk):
                 inner.pack_configure(padx=pad)
         scroller.inner.bind("<Configure>", fit, add="+")
         return inner
+
+    # ------------------------------------------------------------------ projects: copy to a new location
+    def _build_project(self, parent):
+        import project
+        self._project_mod = project
+        P = self.pv = {
+            "source": tk.StringVar(), "dest": tk.StringVar(), "mode": tk.StringVar(value=project.MODES["lossless"]),
+            "cap": tk.BooleanVar(value=False), "max_px": tk.StringVar(value="3840"), "min_mb": tk.StringVar(value="1"),
+            "dedupe": tk.BooleanVar(value=True), "keep": tk.StringVar(value=dupes.KEEP_RULES["oldest"]),
+            "acl": tk.BooleanVar(value=True), "mirror": tk.BooleanVar(value=True),
+            "workers": tk.StringVar(value="Automatic"),
+        }
+        page = ui.ScrollFrame(parent)
+        inner = self._centered(page, 880, top=30)
+        ttk.Label(inner, text="Copy to a new location", font=("Segoe UI Semibold", 20)).pack(anchor="w")
+        ui.WrapLabel(inner, text="Copies everything from the source to the destination - leaving out duplicates and "
+                                 "shrinking PDFs and pictures on the way - and keeps the copy up to date: sync again "
+                                 "as often as you like, and only new, changed and deleted files are handled. The "
+                                 "source is never changed, so the old server keeps the original of every file.",
+                     foreground=MUTED).pack(fill="x", pady=(2, 10))
+        top = ttk.Frame(inner)
+        top.pack(fill="x", pady=(0, 10))
+        ttk.Button(top, text="Open a project…", command=self._project_open).pack(side="left")
+        ttk.Button(top, text="New project", command=self._project_new).pack(side="left", padx=(8, 0))
+        self.proj_label = ttk.Label(top, text="", foreground=MUTED)
+        self.proj_label.pack(side="left", padx=(14, 0))
+
+        def folder_row(label, key, title):
+            ttk.Label(inner, text=label, font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(6, 2))
+            r = ttk.Frame(inner)
+            r.pack(fill="x")
+            e = ttk.Entry(r, textvariable=P[key], font=("Segoe UI", 11), style="Fast.TEntry")
+            e.pack(side="left", fill="x", expand=True)
+
+            def pick():
+                d = filedialog.askdirectory(title=title, initialdir=P[key].get() or None)
+                if d:
+                    P[key].set(os.path.normpath(d))
+            b = ttk.Button(r, text="Browse…", command=pick)
+            b.pack(side="left", padx=(8, 0))
+            return e, b
+        self.proj_src_w = folder_row("Source (copied from - only ever read)", "source", "Source folder")
+        self.proj_dst_w = folder_row("Destination (copied to - the project is saved here)", "dest", "Destination folder")
+
+        c = Card(inner)
+        c.pack(fill="x", pady=(16, 10))
+        r1 = ui.FlowFrame(c, gap=6)
+        r1.pack(fill="x")
+        r1.add(ttk.Checkbutton(r1, text="Leave out duplicates (exact and same-content copies)", variable=P["dedupe"]))
+        k = ttk.Frame(r1)
+        ttk.Label(k, text="Keep:").pack(side="left")
+        ttk.Combobox(k, textvariable=P["keep"], state="readonly", width=20,
+                     values=list(dupes.KEEP_RULES.values())[:4]).pack(side="left", padx=6)
+        r1.add(k, space=16)
+        ui.WrapLabel(c, text="Left-out copies are listed in the report with the copy that was kept. Look-alike "
+                             "copies (re-scans, resized pictures) are always copied.",
+                     foreground=MUTED).pack(fill="x", pady=(2, 8))
+        r2 = ui.FlowFrame(c, gap=6)
+        r2.pack(fill="x")
+        r2.add(ttk.Label(r2, text="Shrink PDFs and pictures:"))
+        r2.add(ttk.Combobox(r2, textvariable=P["mode"], state="readonly", width=22,
+                            values=list(project.MODES.values()) + ["Off - copy them unchanged"]), space=4)
+        cap = ttk.Frame(r2)
+        ttk.Checkbutton(cap, text="Also scale pictures down to", variable=P["cap"]).pack(side="left")
+        ttk.Spinbox(cap, from_=640, to=20000, increment=160, textvariable=P["max_px"], width=6).pack(side="left", padx=4)
+        ttk.Label(cap, text="px").pack(side="left")
+        r2.add(cap, space=16)
+        r3 = ui.FlowFrame(c, gap=6)
+        r3.pack(fill="x", pady=(8, 0))
+        m = ttk.Frame(r3)
+        ttk.Label(m, text="Only shrink or compare files larger than").pack(side="left")
+        ttk.Spinbox(m, from_=0, to=10000, textvariable=P["min_mb"], width=5).pack(side="left", padx=4)
+        ttk.Label(m, text="MB (smaller files are copied as they are)").pack(side="left")
+        r3.add(m)
+        w = ttk.Frame(r3)
+        ttk.Label(w, text="Work on").pack(side="left")
+        ttk.Combobox(w, textvariable=P["workers"], state="readonly", width=10,
+                     values=["Automatic"] + [str(i) for i in range(1, parallel.max_workers() + 1)]).pack(side="left", padx=4)
+        ttk.Label(w, text="files at a time").pack(side="left")
+        r3.add(w, space=16)
+        ttk.Checkbutton(c, text="Copy permissions and owner (needs an administrator or Backup Operator account to copy "
+                                "owners)", variable=P["acl"]).pack(anchor="w", pady=(10, 0))
+        ttk.Checkbutton(c, text="When a file is deleted from the source, remove it from the destination too (it is moved "
+                                "to a recoverable 'Removed by re-sync' folder)", variable=P["mirror"]).pack(anchor="w", pady=(4, 0))
+
+        self.proj_status = Card(inner)
+        self.proj_status.pack(fill="x", pady=(0, 10))
+        self.proj_status_title = ttk.Label(self.proj_status, text="Not run yet", font=("Segoe UI Semibold", 12))
+        self.proj_status_title.pack(anchor="w")
+        self.proj_status_text = ui.WrapLabel(self.proj_status, text="Choose the folders and click Preview to see what "
+                                                                    "will happen, or Start copying.", foreground=MUTED)
+        self.proj_status_text.pack(fill="x", pady=(4, 6))
+        sb = ttk.Frame(self.proj_status)
+        sb.pack(anchor="w")
+        self.proj_rep_btn = ttk.Button(sb, text="Open report", state="disabled",
+                                       command=lambda: open_path(self._proj_last_report))
+        self.proj_rep_btn.pack(side="left")
+        self.proj_dst_btn = ttk.Button(sb, text="Open destination", state="disabled",
+                                       command=lambda: open_path(self.pv["dest"].get()))
+        self.proj_dst_btn.pack(side="left", padx=(8, 0))
+
+        foot = ttk.Frame(inner)
+        foot.pack(fill="x", pady=(6, 0))
+        ttk.Button(foot, text="← Back", command=lambda: self.show("review" if self.scanned else "scan")).pack(side="left")
+        self.proj_go = ttk.Button(foot, text="Start copying", style="Big.Accent.TButton",
+                                  command=lambda: self._project_run(False))
+        self.proj_go.pack(side="right")
+        ttk.Button(foot, text="Preview", command=lambda: self._project_run(True)).pack(side="right", padx=(0, 10))
+        self._proj_loaded = None
+        self._proj_last_report = ""
+        return page
+
+    def _open_project_page(self):
+        if self.activity:
+            return
+        if self._proj_loaded is None and self.v["last_project"].get():
+            try:
+                self._project_fill(self._project_mod.Project.load(self.v["last_project"].get()))
+            except (OSError, ValueError):
+                pass
+        self.show("project")
+
+    def _project_new(self):
+        self._proj_loaded = None
+        for key, val in (("source", ""), ("dest", ""), ("mode", self._project_mod.MODES["lossless"]), ("cap", False),
+                         ("max_px", "3840"), ("min_mb", "1"), ("dedupe", True), ("keep", dupes.KEEP_RULES["oldest"]),
+                         ("acl", True), ("mirror", True), ("workers", "Automatic")):
+            self.pv[key].set(val)
+        self._project_status(None)
+
+    def _project_open(self):
+        p = filedialog.askopenfilename(title="Open a project (project.json in the destination's "
+                                             f"'{self._project_mod.PROJECT_DIR}' folder)",
+                                       filetypes=[("Project", "project.json"), ("JSON", "*.json")])
+        if not p:
+            return
+        try:
+            self._project_fill(self._project_mod.Project.load(p))
+        except (OSError, ValueError, TypeError) as e:
+            messagebox.showerror(APP, f"That is not a project file:\n{e}")
+
+    def _project_fill(self, pj):
+        mods = self._project_mod.MODES
+        self._proj_loaded = pj
+        P = self.pv
+        P["source"].set(pj.source); P["dest"].set(pj.dest)
+        P["mode"].set(mods.get(pj.mode, "Off - copy them unchanged"))
+        P["cap"].set(bool(pj.max_px)); P["max_px"].set(str(pj.max_px or 3840)); P["min_mb"].set(f"{pj.min_mb:g}")
+        P["dedupe"].set(pj.dedupe); P["keep"].set(dupes.KEEP_RULES.get(pj.keep, dupes.KEEP_RULES["oldest"]))
+        P["acl"].set(pj.acl); P["mirror"].set(pj.mirror)
+        P["workers"].set(str(pj.workers) if pj.workers else "Automatic")
+        self.v["last_project"].set(pj.dest)
+        self._project_status(pj.runs[-1] if pj.runs else None)
+
+    def _project_status(self, last, summary=None):
+        """The status card: the last sync (or the summary of the one that just finished)."""
+        has = self._proj_loaded is not None
+        self.proj_label.config(text=f"Project: {self.pv['dest'].get()}" if has else "New project (saved when you start)")
+        for w in (self.proj_src_w + self.proj_dst_w):
+            w.configure(state="disabled" if has else "normal")
+        self.proj_go.config(text="Sync changes" if has and self._proj_loaded.runs else "Start copying")
+        self.proj_dst_btn.config(state="normal" if has else "disabled")
+        self.proj_rep_btn.config(state="normal" if self._proj_last_report else "disabled")
+        if summary is not None:
+            self.proj_status_title.config(text="Preview" if summary.get("preview") else f"Sync finished ({summary['when']})")
+            text = "\n".join(self._project_mod.summary_text(summary))
+            if not summary.get("preview"):
+                text += (f"\n\nDestination now: {summary.get('dest_files', 0):,} files, "
+                         f"{human(summary.get('dest_bytes', 0))}; {summary.get('left_total', 0):,} duplicates left out"
+                         + (f"; {summary['errors_total']:,} files with errors (retried on the next sync)"
+                            if summary.get("errors_total") else ""))
+            self.proj_status_text.config(text=text)
+        elif last:
+            self.proj_status_title.config(text=f"Last sync: {last['when']}")
+            self.proj_status_text.config(text=(
+                f"{last['copied'] + last['shrunk']:,} copied ({last['shrunk']:,} shrunk, saved {human(last['saved'])}), "
+                f"{last['left_out']:,} duplicates left out, {last['removed']:,} removed, {last['errors']:,} errors"
+                + (f"\nStopped early: {last['stopped']}" if last.get("stopped") else "")
+                + "\n\nClick Sync changes to copy what is new or changed since then."))
+        else:
+            self.proj_status_title.config(text="Not run yet")
+            self.proj_status_text.config(text="Choose the folders and click Preview to see what will happen, "
+                                              "or Start copying.")
+
+    def _project_from_form(self):
+        project = self._project_mod
+        P = self.pv
+        src, dst = P["source"].get().strip().strip('"'), P["dest"].get().strip().strip('"')
+        if not src or not dst:
+            messagebox.showerror(APP, "Choose a source and a destination folder.")
+            return None
+        mode = next((k for k, v in project.MODES.items() if v == P["mode"].get()), "off")
+        try:
+            max_px = int(P["max_px"].get()) if P["cap"].get() else 0
+            min_mb = float(P["min_mb"].get() or 0)
+        except ValueError:
+            messagebox.showerror(APP, "Check the picture size and file size numbers.")
+            return None
+        keep = next((k for k, v in dupes.KEEP_RULES.items() if v == P["keep"].get()), "oldest")
+        try:
+            workers = int(P["workers"].get())
+        except ValueError:
+            workers = 0
+        pj = self._proj_loaded or project.Project(source=os.path.abspath(src), dest=os.path.abspath(dst),
+                                                  created=time.strftime("%Y-%m-%d %H:%M"))
+        pj.mode, pj.max_px, pj.min_mb, pj.dedupe, pj.keep = mode, max_px, min_mb, P["dedupe"].get(), keep
+        pj.acl, pj.mirror, pj.workers = P["acl"].get(), P["mirror"].get(), workers
+        return pj
+
+    def _project_run(self, preview: bool, allow_mass_remove: bool = False):
+        project = self._project_mod
+        pj = self._project_from_form()
+        if pj is None:
+            return
+        err = pj.check()
+        if err:
+            messagebox.showerror(APP, err)
+            return
+        if self._proj_loaded is None:
+            if project.exists(pj.dest):
+                if not messagebox.askyesno(APP, "The destination already has a project. Open it instead?"):
+                    return
+                self._project_fill(project.Project.load(pj.dest))
+                return
+            if os.path.isdir(pj.dest) and any(os.scandir(pj.dest)) and not messagebox.askyesno(
+                    APP, f"The destination already has files in it:\n{pj.dest}\n\nFiles with the same name as a "
+                         f"source file will be replaced by the copy. Other files are left alone. Continue?",
+                    icon="warning"):
+                return
+            try:
+                os.makedirs(pj.dest, exist_ok=True)
+                pj.save()
+            except OSError as e:
+                messagebox.showerror(APP, f"Can't write to the destination:\n{e}")
+                return
+            self._proj_loaded = pj
+        else:
+            pj.save()
+        self.v["last_project"].set(pj.dest)
+        self._save_settings()
+        self._proj_preview = preview
+        self._busy("project", "Previewing the copy" if preview else "Copying to the new location", preview=preview)
+        self._start_worker(worker.project_sync, (pj.dest, preview, allow_mass_remove, self.q, self.cancel))
+
+    def _project_finished(self, s):
+        self._idle()
+        project = self._project_mod
+        try:
+            self._proj_loaded = project.Project.load(self.pv["dest"].get())
+        except (OSError, ValueError):
+            pass
+        self.show("project")
+        if s is None:
+            self._project_status(None)
+            messagebox.showerror(APP, "The sync could not run:\n\n" + "\n".join(self.errors[:5]))
+            return
+        self._proj_last_report = s.get("report", "")
+        self._project_status(None, s)
+        if not s.get("preview") and s.get("to_remove") and s.get("held_back", "").endswith("confirm to remove them"):
+            if messagebox.askyesno(APP, f"{s['to_remove']:,} files were deleted from the source since the last sync - "
+                                        f"more than {project.MASS_REMOVE_FRACTION:.0%} of the destination.\n\n"
+                                        f"Remove them from the destination too? They are moved to a 'Removed by "
+                                        f"re-sync' folder in the project folder, so they can be recovered.",
+                                   icon="warning"):
+                self._project_run(False, allow_mass_remove=True)
 
     # ------------------------------------------------------------------ page 1: scan
     def _build_scan(self, parent):
@@ -897,6 +1166,9 @@ class App(tk.Tk):
         self.busy_prog.config(mode="indeterminate", value=0)
         self.busy_prog.start(12)
         self.busy_stop.config(state="normal", text="Stop")
+        if what == "project" and not preview:
+            self.busy_sub.config(text="Copying to the destination - the source is only read. Stop finishes the "
+                                      "current files safely; sync again to carry on.", foreground=MUTED)
         self.anim.start("rummage" if what in ("scan", "restore") else ("rehearse" if preview else "crush"))
         self.show("busy")
 
@@ -1590,6 +1862,12 @@ class App(tk.Tk):
                     self._restore_result = (restored, skipped, msgs)
                 elif kind == "error":
                     self.errors.append(msg[1])
+                elif kind == "projectdone":
+                    self.worker = None
+                    if self._closing:
+                        self.destroy()
+                        return
+                    self._project_finished(msg[1])
                 elif kind in ("scandone", "rundone", "restoredone"):
                     self.worker = None
                     if self._closing:

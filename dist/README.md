@@ -1,4 +1,4 @@
-# Share Space Saver 3.2.1
+# Share Space Saver 3.3
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -45,6 +45,40 @@ Files are never converted to another format, because that would change extension
 - **Be careful with workbooks that other workbooks link to** (formulas like `=[budget.xlsx]Budget!D6`). A shortcut left in place of a removed copy doesn't keep such links working. Check those before removing.
 
 ---
+
+## Copy to a new location (projects)
+For moving a share to a new server while keeping the old one as an archive. **Copy to a new location…** (top right) sets up a *project*: a source folder, a destination folder and options. A sync then:
+
+1. **copies every file and folder** from the source to the destination, with the dates (created, modified, accessed), attributes and, if ticked, **permissions and owner** (like `robocopy /COPYALL`),
+2. **leaves out duplicates**: exact and same-content copies aren't written to the destination. The report lists each one with the copy that was kept. Look-alike copies (re-scans, resized pictures) are always copied,
+3. **shrinks PDFs and pictures** in the destination copy (Lossless by default, or Automatic / Visually lossless / Off, and the optional picture size cap),
+4. **never changes the source**: it is only read, so the old server keeps the original of every file, unshrunk.
+
+**Sync again** as often as you like: only files that are new or changed since the last sync are copied (and shrunk), and files deleted from the source are removed from the destination. They are moved to a `Removed by re-sync <date>` folder, not deleted, so they can be recovered. Untick the option to keep them instead. A first copy of a big share can take days: stop it any time (or let `--max-minutes` stop it) and the next sync carries on where it left off.
+
+How the copy is kept safe:
+- **Nothing is removed if the source looks offline**: if the source can't be reached, looks empty, or a folder can't be read, nothing under it is removed from the destination. If more than 10% of the destination would be removed in one go, you're asked first (`--allow-mass-remove` on the command line).
+- **A duplicate is only left out once its kept copy is safely in the destination.** If copying the kept copy fails, a duplicate is copied instead. Once a file has been copied it stays the kept copy, so a later sync never swaps a copied file for another one. If a kept copy is deleted from the source, one of its duplicates is copied in its place.
+- Files are copied to a temporary `.sss-partial` name and only renamed when complete. Shrinking is then done on the destination copy with the usual safety checks.
+- Folder links (junctions, symbolic links) are not followed. Paths longer than 260 characters work.
+- The destination folder itself keeps the permissions it already has (an admin may have set them on purpose). Everything inside it gets the source's.
+
+Everything the project needs lives in a hidden **`Share Space Saver project`** folder in the destination: `project.json` (the settings), `files.jsonl` (what was done to each file), the fingerprint cache, a CSV report for every sync, and the `Removed by re-sync` folders. The project can be opened and continued from any PC with **Open a project…**. Delete that folder once you've finished with the project.
+
+Notes:
+- Permissions and owner: the account running it needs to be an administrator or **Backup Operator** on both servers to copy owners (and auditing). Without that, it copies the permissions and notes "owner not copied" in the report. The account needs read access to every source file. Files it can't read are reported as errors and retried on the next sync.
+- A sync looks at the source's size and Date modified to spot changes. A file changed in the destination is not noticed (the destination is meant to be read-only until you switch over).
+- Run it on the **new** server if you can: the files are read across the network once and written locally.
+
+Command line (handy for a scheduled overnight sync):
+```
+ShareSpaceSaverCLI project create <source> <dest> [--mode lossless|auto|visual|off] [--max-px N] [--min-mb 1]
+                                  [--keep-duplicates] [--keep oldest|newest|shortest|largest] [--no-acl] [--no-mirror]
+                                  [--workers N] [--min-saving 5]
+ShareSpaceSaverCLI project sync   <dest> [--preview] [--max-minutes N] [--allow-mass-remove] [--workers N]
+ShareSpaceSaverCLI project status <dest>
+```
+`sync` exits with 0 when all went well, 1 if some files had errors (they're retried next time), 4 if it was stopped early (time limit or Ctrl+C), and 5 if deleted files were held back (source offline, or more than 10% needing `--allow-mass-remove`).
 
 ## Duplicates
 
