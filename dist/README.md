@@ -1,4 +1,4 @@
-# Share Space Saver 3.1.2
+# Share Space Saver 3.2
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -58,7 +58,7 @@ Files are never converted to another format, because that would change extension
 
 Only **Exact** and **Same content** are ever ticked for you. A look-alike can be a different version, edit or crop, so those are left for a person to check. The preview panel shows page 1 (or the picture) of both copies side by side, with the reason for the rating, such as *"The pictures look identical (4032×3024 and 1600×1200 - a resized copy)"*.
 
-The visual comparison (on by default in the GUI) is slow the first time it sees a file. The results are remembered in `reports\fingerprints.jsonl`, so later scans of the same share only check files that are new or changed.
+The visual comparison (on by default in the GUI) is slow the first time it sees a file. The results are remembered in `reports\fingerprints.jsonl` as they are made, so later scans of the same share only check files that are new or changed, and a scan that is cancelled, crashes or loses power carries on from where it stopped.
 
 ### Which copy is kept
 In each group one copy is kept (★), and you can change it. The rules: **oldest** (default), **newest**, **shortest path**, **largest**, or **a preferred folder**. Two copies are always preferred, whatever the rule:
@@ -76,7 +76,7 @@ If copies in a group have **different folder permissions**, the group is flagged
 
 Before each file is removed it's checked again: it must still exist, with the same size and date as when scanned, and the copy being kept must still exist and be unchanged. If anything differs the file is skipped.
 
-Pick a quarantine folder **outside** the folder you're scanning, on the same share or drive (moves are then instant). Quarantine folders, backup folders and any folder named `Share Space Saver 20…` (or the old `PDF Space Saver 20…`) are always skipped by scans.
+Pick a quarantine folder **outside** the folder you're scanning, on the same share or drive (moves are then instant). If you leave the folder empty, the app offers one when you click Run: `Share Space Saver quarantine - <folder>` next to the scanned folder, or `Share Space Saver quarantine` inside it if you scanned the root of a share. Quarantine folders, backup folders and any folder named `Share Space Saver 20…`, `Share Space Saver quarantine…` (or the old `PDF Space Saver 20…`) are always skipped by scans.
 
 ### Undoing it
 GUI: **Undo a duplicate clean-up…** (top right) and choose the run's `manifest.csv`, or **Undo duplicate removal** on the results page.
@@ -121,7 +121,7 @@ The file is copied to local temp and optimised there, then verified. PDFs must h
 ## GUI
 Three steps, shown across the top:
 
-1. **Scan**: choose the folder, the **file types** (*PDFs*, *Pictures*) and what to look for (*Duplicates*, *Files that can be shrunk*). Nothing is changed.
+1. **Scan**: choose the folder, how many files to **work on at a time**, the **file types** (*PDFs*, *Pictures*, *Word & Excel*) and what to look for (*Duplicates*, *Files that can be shrunk*). Nothing is changed. While it works, the progress line shows how many files are done and roughly how long is left.
 2. **Review**: summary tiles (files found, split into PDFs and pictures), then two tabs.
    - **Duplicates**: each group with its kept copy (★) and the other copies (☑ remove / ☐ leave), with the match type, confidence, size, date and folder. Click the box to change it. Select a copy to compare it with the kept copy, and use **Keep this copy instead** to change the keeper. Right-click for Open / Show in folder. Change the keep rule for all groups at the top, or filter to one kind of match.
    - **Shrink**: each file's type, details (pages, or pixel size and JPEG quality / TIFF compression), potential (High/Medium/Low) and suggested mode. Files ticked as duplicates are greyed out, since they'll be removed first.
@@ -149,11 +149,12 @@ ShareSpaceSaverCLI run     <folder> [--types ...] [--mode lossless|visual|auto] 
                            [--quarantine DIR] [--keep oldest|newest|shortest|largest] [--no-shrink] [--exclude DIR]...
                            [--files suggested|all] [--min-saving 5] [--max-minutes N] [--max-files N]
                            [--target-dpi 300] [--above-dpi 450] [--quality 85] [--no-gray] [--skip-pdfa]
-                           [--state FILE | --no-state] [--report file.csv] [--log file.log]
+                           [--state FILE | --no-state] [--workers N] [--report file.csv] [--log file.log]
 ShareSpaceSaverCLI restore <manifest.csv>
 ```
 - **`--types`** picks the files: `pdf` (the default, so existing PDF scripts behave as before), `pictures`, `office` (Word & Excel), a comma list such as `pdf,office`, or `all`. **`all` now includes Word & Excel**, so a scheduled `--types all --dedupe content` run will also quarantine Word/Excel copies that are exact or same content. Use `--types pdf,pictures` to keep the 3.0 behaviour. Pictures are often small, so with pictures consider `--min-mb 0` or a lower value than the default of 1.
 - **`--max-px N`** (scan and run) also scales down JPEG, TIFF and PNG pictures whose long side is over N pixels, keeping the aspect ratio. See *Picture size cap*. Off unless given. With a state file, adding or changing the cap makes the next run look at files again that earlier runs had already done.
+- **`--workers N`** (scan, dupes and run) works on N files at a time. The default is automatic: one less than the number of processors, at most 8. `--workers 1` works one file at a time, as before 3.2. Ctrl+C stops handing out new files; the ones in progress are finished or left untouched.
 - **Nothing changes without `--apply`.** Without it, `run` is a dry run that reports what could be saved and which duplicates would be removed.
 - **`dupes`** only reports: a CSV of every group, with keep / remove / review suggestions and the confidence. It compares how pages and pictures look unless you add `--no-visual`.
 - **`run --dedupe`** removes duplicates before shrinking. Unattended runs only ever remove the sure matches: `exact` (identical files only) or `content` (identical files, plus same content / identical pixels). Look-alike and possible matches are never removed by the CLI; review those in the GUI or the `dupes` report. `--quarantine` is required unless `--dedupe-action delete`. `--no-shrink` does only the duplicate step.
@@ -205,6 +206,13 @@ The latest version is always at **https://github.com/No99421377/share-space-save
 - Old quarantine folders (`PDF Space Saver 20…`) are still skipped by scans and can still be undone.
 - The duplicate cache (`reports\fingerprints.jsonl`) is rebuilt on the first scan, so that scan is slower.
 - The old exes can be deleted once nothing uses them.
+
+## Large shares and speed
+- **Several files at a time.** The scan, the duplicate check and the run work on several files at once in separate worker processes (see *Work on ___ files at a time* on the Scan page, or `--workers`). In testing, 6 workers fingerprinted files about 3× faster and shrank them about 5× faster than one. Over a network share, the share or the network becomes the limit at some point: if more workers stop helping, use fewer. Workers run at below-normal priority, so the server stays responsive.
+- **Nothing is lost if a scan stops.** Fingerprints are saved as they are made, so the next scan only does the files that are left.
+- **If one file crashes a worker** (a badly damaged file can do that), the other files in progress are retried one at a time, and only the file that crashes it is reported as an error.
+- **Hundreds of thousands of files** work, but take time and memory: the first scan of 500,000 files can take many hours, and the scan may use a few GB of RAM. Later scans are much faster. Scanning one top-level folder at a time keeps each scan shorter, but duplicates are only found within each scan.
+- Ticking, unticking or changing the kept copy redraws only that group, so the duplicate list stays quick with thousands of groups.
 
 ## Notes
 - The Windows **archive bit** is set on files that change, so backups pick up the new versions. Backups and snapshots will grow at first, before space is freed.

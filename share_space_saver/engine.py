@@ -690,7 +690,7 @@ def process_file(path: str, opts: Options, cancel=None, progress=None) -> Result
 
 # --------------------------------------------------------------------------- discovery & reporting
 
-QUARANTINE_PREFIXES = ("Share Space Saver 20", "PDF Space Saver 20")   # run folders made by this app (old name too)
+QUARANTINE_PREFIXES = ("Share Space Saver 20", "PDF Space Saver 20", "Share Space Saver quarantine")   # run folders made by this app (old name too)
 TYPES = ("pdf", "pictures", "office")
 
 
@@ -702,6 +702,18 @@ def wanted(name: str, types=("pdf",)) -> bool:
         return True
     k = pictures.kind_of(name)
     return (k == "pdf" and "pdf" in types) or (bool(k) and k != "pdf" and "pictures" in types)
+
+
+def suggested_quarantine(scan_root: str) -> str:
+    """A quarantine folder on the same share (a move, not a copy over the network): next to the scanned
+    folder, or inside it when that is the share root - named so scans skip it."""
+    root = os.path.abspath(scan_root).rstrip("\\/")
+    parent = os.path.dirname(root)
+    drive_or_share = os.path.splitdrive(root)[0]
+    if parent and parent.rstrip("\\/") != drive_or_share.rstrip("\\/") and os.path.isdir(parent) \
+            and os.access(parent, os.W_OK):
+        return os.path.join(parent, f"Share Space Saver quarantine - {os.path.basename(root)}")
+    return os.path.join(os.path.abspath(scan_root), "Share Space Saver quarantine")
 
 
 def find_files(root: str, recurse: bool, min_bytes: int, cancel=None, exclude=(), types=("pdf",)):

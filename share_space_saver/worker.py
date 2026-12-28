@@ -15,13 +15,28 @@ import os
 import dupes
 import engine
 import office
+import parallel
 import pictures
 
 
+# ------------------------------------------------------------------ tasks run in worker processes
+
+def _analyse_task(job):
+    p, max_px = job
+    cancel = parallel.cancel_event()
+    return engine.analyse(p, cancel) if p.lower().endswith(".pdf") else pictures.analyse_image(p, cancel, max_px)
+
+
+def _shrink_task(job):
+    path, opts = job
+    return engine.process_file(path, opts, parallel.cancel_event())
+
+
 def scan(root: str, recurse: bool, min_bytes: int, tasks: dict, exclude: list, q, cancel):
-    """tasks = {'shrink': bool, 'dupes': bool, 'visual': bool, 'types': ('pdf', 'pictures')}"""
+    """tasks = {'shrink', 'dupes', 'visual': bool, 'types': ('pdf', 'pictures', 'office'), 'workers': int}"""
     try:
         types = tuple(tasks.get("types") or ("pdf",))
+        workers = int(tasks.get("workers") or 1)
         q.put(("progress", "Looking for files", 0, 0, ""))
         files = []
         for p in engine.find_files(root, recurse, min_bytes, cancel, exclude, types):
@@ -42,18 +57,28 @@ def scan(root: str, recurse: bool, min_bytes: int, tasks: dict, exclude: list, q
 
         if tasks.get("shrink"):
             todo = [p for p in files if p.lower().endswith(".pdf") or pictures.can_shrink(p)]
-            for i, p in enumerate(todo, 1):
-                if cancel.is_set():
+            max_px = int(tasks.get("max_px") or 0)
+            jobs = [(p, max_px) for p in todo]
+            for i, ((p, _), a) in enumerate(parallel.run(_analyse_task, jobs, workers, cancel), 1):
+                if isinstance(a, engine.Cancelled) or cancel.is_set():
                     raise engine.Cancelled()
+                if isinstance(a, Exception):
+                    a = engine.Analysis(path=p, kind=pictures.kind_of(p) or "pdf",
+                                        error=f"{type(a).__name__}: {a}"[:200], potential="-",
+                                        suggestion="Skip (could not be read)")
+                    try:
+                        a.size = os.path.getsize(p)
+                    except OSError:
+                        pass
                 q.put(("progress", "Checking what can be shrunk", i, len(todo), p))
-                a = (engine.analyse(p, cancel) if p.lower().endswith(".pdf")
-                     else pictures.analyse_image(p, cancel, int(tasks.get("max_px") or 0)))
                 q.put(("analysed", a, i))
+            if cancel.is_set():
+                raise engine.Cancelled()
 
         if tasks.get("dupes"):
             def prog(label, i, n, path):
                 q.put(("progress", label, i, n, path))
-            fps = dupes.fingerprint_all(files, tasks.get("visual", True), cancel, prog)
+            fps = dupes.fingerprint_all(files, tasks.get("visual", True), cancel, prog, workers=workers)
             q.put(("progress", "Grouping duplicates", 0, 0, ""))
             groups = dupes.find_groups(fps, tasks.get("visual", True), cancel, prog)
             q.put(("progress", "Checking folder permissions", 0, 0, ""))
@@ -85,13 +110,18 @@ def run(plan: dict, q, cancel):
 
         shrink = [(iid, p) for iid, p in (plan.get("shrink_jobs") or []) if os.path.normcase(p) not in removed]
         opts = plan.get("opts")
-        for n, (iid, path) in enumerate(shrink, 1):
-            if cancel.is_set():
-                break
-            q.put(("progress", "Shrinking" if not opts.dry_run else "Measuring savings", n, len(shrink), path))
-            r = engine.process_file(path, opts, cancel,
-                                    lambda s, n=n, path=path: q.put(("step", path, n, len(shrink), s)))
-            q.put(("result", iid, r, n))
+        workers = int(plan.get("workers") or 1)
+        iids = {p: iid for iid, p in shrink}
+        label = "Shrinking" if not opts.dry_run else "Measuring savings"
+        if shrink:
+            q.put(("progress", label, 0, len(shrink), shrink[0][1]))
+        jobs = [(p, opts) for _, p in shrink]
+        for n, ((path, _), r) in enumerate(parallel.run(_shrink_task, jobs, workers, cancel), 1):
+            if isinstance(r, Exception):
+                r = engine.Result(path=path, status="Error", detail=f"{type(r).__name__}: {r}"[:300],
+                                  original=os.path.getsize(path) if os.path.exists(path) else 0)
+            q.put(("progress", label, n, len(shrink), path))
+            q.put(("result", iids[path], r, n))
     except Exception as e:  # noqa: BLE001
         q.put(("error", f"Run failed: {type(e).__name__}: {e}"))
     finally:

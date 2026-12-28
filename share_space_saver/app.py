@@ -26,6 +26,7 @@ import worker
 from engine import human
 
 import office
+import parallel
 import pictures
 import updater
 
@@ -38,7 +39,7 @@ DEFAULTS = dict(folder="", recurse=True, min_mb="0", do_pdf=True, do_pics=True, 
                 do_dupes=True, do_shrink=True, visual=True,
                 keep_rule="oldest", keep_folder="", dup_action="quarantine", quarantine="",
                 mode="lossless", target_dpi="300", over_dpi="450", quality="85", gray=True,
-                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="")
+                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="", workers="Automatic")
 
 FILTERS = {"All matches": None, "Sure matches (Exact, Same content)": ("exact", "content"),
            "Looks the same": ("visual",), "Possible": ("possible",)}
@@ -446,6 +447,13 @@ class App(tk.Tk):
         ttk.Spinbox(mb, from_=0, to=10000, textvariable=self.v["min_mb"], width=6).pack(side="left", padx=6)
         ttk.Label(mb, text="MB").pack(side="left")
         row2.add(mb, space=24)
+        wk = ttk.Frame(row2)
+        ttk.Label(wk, text="Work on").pack(side="left")
+        ttk.Combobox(wk, textvariable=self.v["workers"], state="readonly", width=16,
+                     values=[f"Automatic"] + [str(i) for i in range(1, parallel.max_workers() + 1)]).pack(
+            side="left", padx=6)
+        ttk.Label(wk, text=f"files at a time (this computer has {parallel.max_workers()} processors)").pack(side="left")
+        row2.add(wk, space=24)
         row3 = ui.FlowFrame(inner, gap=6)
         row3.pack(fill="x", pady=(8, 24))
         row3.add(ttk.Label(row3, text="File types:"))
@@ -490,6 +498,23 @@ class App(tk.Tk):
         bar.pack(fill="x", pady=(26, 0))
         ttk.Button(bar, text="Scan", style="Big.Accent.TButton", command=self._scan).pack(side="right")
         return page
+
+    def _ask_quarantine(self) -> str:
+        """No quarantine folder set: offer one on the same share, or let the user pick."""
+        sug = engine.suggested_quarantine(self.scan_root)
+        ans = messagebox.askyesnocancel(
+            APP, "No quarantine folder is set for the duplicates.\n\nUse this folder?\n\n"
+                 f"{sug}\n\nYes - use it (created if needed)\nNo - choose another folder\nCancel - go back",
+            icon="question")
+        if ans is None:
+            return ""
+        if ans is False:
+            d = filedialog.askdirectory(title="Quarantine folder", initialdir=os.path.dirname(sug) or None)
+            if not d:
+                return ""
+            sug = os.path.normpath(d)
+        self.v["quarantine"].set(sug)
+        return sug
 
     def _pick_dir(self, key, title):
         d = filedialog.askdirectory(title=title, initialdir=self.v[key].get() or None)
@@ -886,7 +911,8 @@ class App(tk.Tk):
     def _start_worker(self, target, args):
         self.cancel.clear()
         self._dead_polls = 0
-        self.worker = self._mp.Process(target=target, args=args, daemon=True)
+        # not a daemon: it starts its own worker processes (see parallel.py)
+        self.worker = self._mp.Process(target=target, args=args, daemon=False)
         self.worker.start()
 
     # ------------------------------------------------------------------ scan
@@ -904,7 +930,7 @@ class App(tk.Tk):
             return
         types = tuple(t for t, k in (("pdf", "do_pdf"), ("pictures", "do_pics"), ("office", "do_office")) if self.v[k].get())
         tasks = {"dupes": self.v["do_dupes"].get(), "shrink": self.v["do_shrink"].get(), "visual": self.v["visual"].get(),
-                 "types": types, "max_px": self._max_px()}
+                 "types": types, "max_px": self._max_px(), "workers": self._workers()}
         if tasks["max_px"] is None:
             messagebox.showerror(APP, "Enter the picture size cap as a whole number of pixels (at least 100).")
             return
@@ -992,35 +1018,40 @@ class App(tk.Tk):
         many = len(self.groups) > 40
         for g in self.groups:
             rel = g.relations()
-            others = [(p, rel[p]) for p in rel if p != g.keeper]
-            if want and not any(r[0] in want for p, r in others):
+            if want and not any(r[0] in want for p, r in rel.items() if p != g.keeper):
                 continue
-            free = sum(g.member(p).size for p, _ in others if self.dup_sel.get(p))
             gi = f"g{g.gid}"
-            label = f"{os.path.basename(g.keeper)}"
-            t.insert("", "end", iid=gi, text=label, open=open_state.get(gi, not many), tags=("group",),
-                     values=("", f"{dupes.TIER_LABEL[g.tier]} · {g.confidence}%", f"{human(free)} to free" if free else "",
-                             "", f"{len(g.members)} copies", "⚠ permissions differ" if g.acl_differs else ""))
-            self._dup_iids[gi] = ("g", g)
-            order = [g.keeper] + sorted((p for p, _ in others), key=lambda p: -rel[p][1])
-            for k, p in enumerate(order):
-                m = g.member(p)
-                keep = p == g.keeper
-                sel = self.dup_sel.get(p, False)
-                tier, conf, reason = rel.get(p, ("", 0, ""))
-                notes = []
-                if m.signed:
-                    notes.append("signed")
-                if g.acl_differs and m.acl and len({x.acl for x in g.members if x.acl}) > 1:
-                    notes.append("own permissions")
-                mi = f"m{g.gid}_{k}"
-                t.insert(gi, "end", iid=mi, text=os.path.basename(p),
-                         tags=("keep",) if keep else (("remove",) if sel else ()),
-                         values=("★ Keep" if keep else ("☑ Remove" if sel else "☐ Leave"),
-                                 "" if keep else f"{dupes.TIER_LABEL.get(tier, tier)} · {conf}%",
-                                 human(m.size), fmt_time(m.mtime_ns), os.path.dirname(self._rel(p)) or ".",
-                                 ", ".join(notes)))
-                self._dup_iids[mi] = ("m", g, p)
+            self._insert_group(g, rel, "end", open_state.get(gi, not many))
+
+    def _insert_group(self, g, rel, index, is_open):
+        """One group's header row and member rows (used for the whole list and for one-group refreshes)."""
+        t = self.dt
+        others = [(p, rel[p]) for p in rel if p != g.keeper]
+        free = sum(g.member(p).size for p, _ in others if self.dup_sel.get(p))
+        gi = f"g{g.gid}"
+        t.insert("", index, iid=gi, text=os.path.basename(g.keeper), open=is_open, tags=("group",),
+                 values=("", f"{dupes.TIER_LABEL[g.tier]} · {g.confidence}%", f"{human(free)} to free" if free else "",
+                         "", f"{len(g.members)} copies", "⚠ permissions differ" if g.acl_differs else ""))
+        self._dup_iids[gi] = ("g", g)
+        order = [g.keeper] + sorted((p for p, _ in others), key=lambda p: -rel[p][1])
+        for k, p in enumerate(order):
+            m = g.member(p)
+            keep = p == g.keeper
+            sel = self.dup_sel.get(p, False)
+            tier, conf, reason = rel.get(p, ("", 0, ""))
+            notes = []
+            if m.signed:
+                notes.append("signed")
+            if g.acl_differs and m.acl and len({x.acl for x in g.members if x.acl}) > 1:
+                notes.append("own permissions")
+            mi = f"m{g.gid}_{k}"
+            t.insert(gi, "end", iid=mi, text=os.path.basename(p),
+                     tags=("keep",) if keep else (("remove",) if sel else ()),
+                     values=("★ Keep" if keep else ("☑ Remove" if sel else "☐ Leave"),
+                             "" if keep else f"{dupes.TIER_LABEL.get(tier, tier)} · {conf}%",
+                             human(m.size), fmt_time(m.mtime_ns), os.path.dirname(self._rel(p)) or ".",
+                             ", ".join(notes)))
+            self._dup_iids[mi] = ("m", g, p)
 
     def _dup_click(self, e):
         iid = self.dt.identify_row(e.y)
@@ -1041,13 +1072,22 @@ class App(tk.Tk):
             self._refresh_group(info[1], select=self.dt.focus())
 
     def _refresh_group(self, g, select=None):
+        """Redraw just this group (fast even with thousands of groups); the whole list if it isn't shown."""
         y = self.dt.yview()[0]
-        self._fill_dupes()
+        gi = f"g{g.gid}"
+        if self.dt.exists(gi):
+            index, is_open = self.dt.index(gi), self.dt.item(gi, "open")
+            self.dt.delete(gi)
+            for iid in [i for i, x in self._dup_iids.items() if x[1] is g]:
+                del self._dup_iids[iid]
+            self._insert_group(g, g.relations(), index, is_open)
+        else:
+            self._fill_dupes()
         self.dt.yview_moveto(y)
         if select and self.dt.exists(select):
             self.dt.selection_set(select)
             self.dt.focus(select)
-        self._update_review()
+        self._update_review(paths=[m.path for m in g.members])
 
     def _dup_menu(self, e):
         iid = self.dt.identify_row(e.y)
@@ -1260,10 +1300,16 @@ class App(tk.Tk):
         return jobs
 
     def _dup_plan_size(self):
-        jobs = self._dup_jobs()
-        return len(jobs), sum(j.size for j in jobs)
+        n = b = 0
+        for g in self.groups:
+            for m in g.members:
+                if m.path != g.keeper and self.dup_sel.get(m.path):
+                    n += 1
+                    b += m.size
+        return n, b
 
-    def _update_review(self):
+    def _update_review(self, paths=None):
+        """Refresh the summary tiles; Shrink rows for `paths` only (all rows when None)."""
         n, size = self.found[:2]
         kinds = self.found[2] if len(self.found) > 2 else {}
         split = " · ".join(f"{kinds[k]:,} {w}" for k, w in (("pdf", "PDFs"), ("pictures", "pictures"), ("office", "Word/Excel")) if kinds.get(k))
@@ -1285,7 +1331,13 @@ class App(tk.Tk):
             self.t_shrink.set("-", "not scanned" if not getattr(self, "scan_tasks", {}).get("shrink") else "nothing found")
         self.nb.tab(self.tab_dupes, text=f"  Duplicates ({len(self.groups)})  ")
         self.nb.tab(self.tab_shrink, text=f"  Shrink ({len(self.rows)})  ")
-        self._refresh_rows()
+        if paths is None:
+            self._refresh_rows()
+        else:
+            by_path = {d["a"].path: iid for iid, d in self.rows.items()} if self.rows else {}
+            for p in paths:
+                if p in by_path:
+                    self._refresh_row(by_path[p])
 
     # ------------------------------------------------------------------ run
     def _opts(self):
@@ -1301,6 +1353,31 @@ class App(tk.Tk):
         except ValueError:
             messagebox.showerror(APP, "Check the numbers under Advanced settings.")
             return None
+
+    def _workers(self) -> int:
+        """Worker processes to use: the setting, or automatic (processors - 1, at most 8)."""
+        try:
+            return max(1, min(int(self.v["workers"].get()), parallel.max_workers()))
+        except ValueError:
+            return parallel.default_workers()
+
+    def _eta(self, label, i, n) -> str:
+        """'about 2 h 10 min left', from the rate since this step started (blank until it is reliable)."""
+        now = time.monotonic()
+        st = getattr(self, "_eta_state", None)
+        if st is None or st[0] != label or i < st[3]:
+            self._eta_state = (label, now, i, i)
+            return ""
+        lbl, t0, i0, _ = st
+        self._eta_state = (lbl, t0, i0, i)
+        done, secs = i - i0, now - t0
+        if done < 5 or secs < 10 or i >= n:
+            return ""
+        left = (n - i) * secs / done
+        if left < 90:
+            return "less than 2 min left"
+        m = int(left // 60)
+        return f"about {m // 60} h {m % 60:02d} min left" if m >= 60 else f"about {m} min left"
 
     def _max_px(self):
         """The picture size cap in pixels, 0 when off, None when the number is not valid."""
@@ -1327,8 +1404,9 @@ class App(tk.Tk):
         dry = self.v["dry_run"].get()
         if jobs and action != "delete":
             if not quarantine:
-                messagebox.showerror(APP, "Choose a quarantine folder for the duplicates.")
-                return
+                quarantine = self._ask_quarantine()
+                if not quarantine:
+                    return
             qn = os.path.normcase(os.path.abspath(quarantine))
             if qn.startswith(os.path.normcase(os.path.abspath(self.scan_root)) + os.sep):
                 if not messagebox.askyesno(APP, "The quarantine folder is inside the scanned folder. It will be "
@@ -1369,7 +1447,7 @@ class App(tk.Tk):
         self.run_started = time.strftime("%Y%m%d_%H%M%S")
         self.run_dry = dry
         plan = dict(dup_jobs=jobs, dup_action=action, quarantine=quarantine, scan_root=self.scan_root,
-                    dry_run=dry, shrink_jobs=shrink, opts=opts)
+                    dry_run=dry, shrink_jobs=shrink, opts=opts, workers=self._workers())
         self._busy("run", "Previewing" if dry else "Working", preview=dry)
         self._start_worker(worker.run, (plan, self.q, self.cancel))
 
@@ -1450,7 +1528,9 @@ class App(tk.Tk):
                             self.busy_prog.stop()
                             self.busy_prog.config(mode="determinate")
                         self.busy_prog.config(maximum=n, value=i)
-                        self.busy_status.config(text=f"{i:,} of {n:,}  ·  {self._rel(path)}"[:140])
+                        eta = self._eta(label, i, n)
+                        self.busy_status.config(text=f"{i:,} of {n:,}{'  ·  ' + eta if eta else ''}  ·  "
+                                                     f"{self._rel(path)}"[:160])
                         self.busy_line = (f"{label}… {i}/{n}", self.busy_line[1])
                     else:
                         if str(self.busy_prog.cget("mode")) != "indeterminate":

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import os
 import sys
 import threading
@@ -32,8 +33,10 @@ import time
 
 import dupes
 import engine
+import parallel
 import pictures
 import updater
+import worker
 from engine import human
 from version import VERSION
 
@@ -71,6 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--max-px", type=int, default=0, metavar="N",
                         help="pictures: scale down any whose long side is over N pixels, keeping the aspect ratio "
                              "(e.g. 3840 = 4K). Off by default")
+        sp.add_argument("--workers", type=int, default=0, metavar="N",
+                        help=f"files to work on at a time (default: automatic = {parallel.default_workers()} on this "
+                             f"computer; 1 = one at a time)")
         sp.add_argument("--report", help="CSV report path (default: reports folder next to the exe)")
         sp.add_argument("--log", help="log file path (default: alongside the report)")
 
@@ -171,6 +177,11 @@ def record_state(path_state: str, path: str, mode: str, status: str):
 
 # ------------------------------------------------------------------ commands
 
+def workers_of(args) -> int:
+    n = getattr(args, "workers", 0) or 0
+    return max(1, min(n, parallel.max_workers())) if n > 0 else parallel.default_workers()
+
+
 TYPE_WORD = {"pdf": "PDFs", "pictures": "pictures", "office": "Word/Excel files"}
 
 
@@ -208,8 +219,16 @@ def collect(args, log) -> list[str]:
 def cmd_scan(args, log, report) -> int:
     rows = []
     files = [p for p in collect(args, log) if p.lower().endswith(".pdf") or pictures.can_shrink(p)]
-    for i, p in enumerate(files, 1):
-        a = analyse_any(p, getattr(args, "max_px", 0) or 0)
+    cancel = multiprocessing.get_context("spawn").Event()
+    jobs = [(p, getattr(args, "max_px", 0) or 0) for p in files]
+    for i, ((p, _), a) in enumerate(parallel.run(worker._analyse_task, jobs, workers_of(args), cancel), 1):
+        if cancel.is_set():
+            log("Stopped by Ctrl+C.")
+            break
+        if isinstance(a, Exception):
+            log(f"({i}/{len(files)}) {p}  could not be read: {type(a).__name__}: {a}")
+            rows.append({"path": p, "status": "Error", "detail": f"{type(a).__name__}: {a}"[:300]})
+            continue
         log(f"({i}/{len(files)}) {p}  {human(a.size)}  {a.type_label} {a.describe}  {a.potential:6} {a.suggestion}"
             f"{'  [' + a.flags + ']' if a.flags else ''}")
         rows.append({"path": a.path, "type": a.type_label, "pages": a.pages, "flags": a.flags,
@@ -220,11 +239,15 @@ def cmd_scan(args, log, report) -> int:
     return 0
 
 
-def _groups(files, visual, keep, log):
+def _groups(files, visual, keep, log, workers=1):
     def prog(label, i, n, path):
         if n and (i == n or i % 50 == 0):
             log(f"  {label}: {i}/{n}")
-    fps = dupes.fingerprint_all(files, visual, progress=prog)
+    cancel = multiprocessing.get_context("spawn").Event()
+    try:
+        fps = dupes.fingerprint_all(files, visual, cancel, progress=prog, workers=workers)
+    except engine.Cancelled:
+        raise KeyboardInterrupt from None   # fingerprints so far are kept in the cache
     groups = dupes.find_groups(fps, visual, progress=prog)
     dupes.annotate_permissions(groups)
     for g in groups:
@@ -234,7 +257,7 @@ def _groups(files, visual, keep, log):
 
 def cmd_dupes(args, log, report) -> int:
     files = collect(args, log)
-    groups = _groups(files, not args.no_visual, args.keep, log)
+    groups = _groups(files, not args.no_visual, args.keep, log, workers_of(args))
     rows, reclaim = [], 0
     with open(report, "w", newline="", encoding="utf-8-sig") as f:
         import csv
@@ -277,7 +300,7 @@ def dedupe_phase(args, files, log) -> tuple:
     tiers = ("exact",) if args.dedupe == "exact" else ("exact", "content")
     log(f"Duplicates: looking for {' + '.join(dupes.TIER_LABEL[t] for t in tiers)} copies "
         f"(keep {args.keep}; action {args.dedupe_action})")
-    groups = _groups(files, False, args.keep, log)
+    groups = _groups(files, False, args.keep, log, workers_of(args))
     jobs = []
     for g in groups:
         k = g.member(g.keeper)
@@ -304,6 +327,23 @@ def dedupe_phase(args, files, log) -> tuple:
     return removed, errors, freed
 
 
+def _run_task(job):
+    """In a worker process: analyse one file, choose the mode, shrink it. Returns (analysis, mode, result, why)."""
+    p, mode, cap, base, which, state, key_visual, key_lossless = job
+    cancel = parallel.cancel_event()
+    a = engine.analyse(p, cancel) if p.lower().endswith(".pdf") else pictures.analyse_image(p, cancel, cap)
+    if mode == "auto":
+        mode = "visual" if a.suggestion == "Visually lossless" else "lossless"
+        if state is not None and already_done(state, p, key_visual if mode == "visual" else key_lossless):
+            return a, mode, None, "done"
+    if a.skip_reason:
+        return a, mode, None, "skip"
+    if which == "suggested" and a.potential not in ("High", "Medium"):
+        return a, mode, None, "unsuggested"
+    opts = engine.Options(**{**base.__dict__, "mode": mode})
+    return a, mode, engine.process_file(p, opts, cancel), ""
+
+
 def cmd_run(args, log, report) -> int:
     if args.backup and not os.path.isdir(args.backup):
         log(f"ERROR: backup folder not found: {args.backup}")
@@ -328,7 +368,6 @@ def cmd_run(args, log, report) -> int:
         log(f"State file: {state_path} ({len(state)} file(s) remembered)")
 
     files = collect(args, log)
-    cancel = threading.Event()
     started = time.monotonic()
     rows, processed, errors, saved, skipped_state = [], 0, 0, 0, 0
     stopped = ""
@@ -343,67 +382,71 @@ def cmd_run(args, log, report) -> int:
 
     cap = getattr(args, "max_px", 0) or 0
     skey = (lambda m: f"{m}@{cap}px") if cap else (lambda m: m)   # a new cap means files are looked at again
-    for i, p in enumerate(files, 1):
-        if args.max_minutes and (time.monotonic() - started) / 60 >= args.max_minutes:
-            stopped = f"time limit of {args.max_minutes:g} minutes reached"
-            break
-        if args.max_files and processed >= args.max_files:
-            stopped = f"file limit of {args.max_files} reached"
-            break
-        if state_path and args.apply and already_done(state, p, skey(args.mode if args.mode != "auto" else "?")):
-            skipped_state += 1
-            continue
+    workers = workers_of(args)
+    if workers > 1 and len(files) > 1:
+        log(f"Working on {workers} files at a time")
+    cancel = multiprocessing.get_context("spawn").Event()
+    track = bool(state_path and args.apply)
+    counter = {"handed_out": 0}
 
-        a = analyse_any(p, getattr(args, "max_px", 0) or 0)
-        mode = args.mode
-        if mode == "auto":
-            mode = "visual" if a.suggestion == "Visually lossless" else "lossless"
-            if state_path and args.apply and already_done(state, p, skey(mode)):
+    def todo():
+        """Hand files to the workers lazily, so the time and file limits stop handing out new ones."""
+        nonlocal stopped, skipped_state
+        for p in files:
+            if args.max_minutes and (time.monotonic() - started) / 60 >= args.max_minutes:
+                stopped = f"time limit of {args.max_minutes:g} minutes reached"
+                return
+            if args.max_files and counter["handed_out"] >= args.max_files:
+                stopped = f"file limit of {args.max_files} reached"
+                return
+            if track and already_done(state, p, skey(args.mode if args.mode != "auto" else "?")):
                 skipped_state += 1
                 continue
+            counter["handed_out"] += 1
+            mine = None
+            if track:                          # only this file's entry travels to the worker
+                k = os.path.normcase(p)
+                mine = {k: state[k]} if k in state else {}
+            yield (p, args.mode, cap, base, args.files, mine, skey("visual"), skey("lossless"))
+
+    n_files = len(files)
+    for i, (job, out) in enumerate(parallel.run(_run_task, todo(), workers, cancel, inline=False), 1):
+        p = job[0]
+        if isinstance(out, Exception):
+            errors += 1
+            log(f"({i}/{n_files}) {p}  ERROR: {type(out).__name__}: {out}")
+            rows.append({"path": p, "status": "Error", "detail": f"{type(out).__name__}: {out}"[:300]})
+            continue
+        a, mode, r, why = out
+        if why == "done":
+            skipped_state += 1
+            continue
         row = {"path": p, "type": a.type_label, "pages": a.pages, "flags": a.flags, "suggestion": a.suggestion,
                "original_bytes": a.size}
-        if a.skip_reason:
+        if why == "skip":
             row.update(status="Skipped", detail=a.skip_reason)
-            log(f"({i}/{len(files)}) {p}  skipped: {a.skip_reason}")
-            if state_path and args.apply and not a.error:
+            log(f"({i}/{n_files}) {p}  skipped: {a.skip_reason}")
+            if track and not a.error:
                 record_state(state_path, p, skey(mode), "Skipped")
             rows.append(row)
             continue
-        if args.files == "suggested" and a.potential not in ("High", "Medium"):
+        if why == "unsuggested":
             continue
-
-        opts = engine.Options(**{**base.__dict__, "mode": mode})
-        res: list = []
-        t = threading.Thread(target=lambda: res.append(engine.process_file(p, opts, cancel)), daemon=True)
-        t.start()
-        try:
-            while t.is_alive():
-                t.join(0.5)
-        except KeyboardInterrupt:
-            log("Ctrl+C - finishing the current file safely, then stopping…")
-            cancel.set()
-            while t.is_alive():
-                try:
-                    t.join(0.5)
-                except KeyboardInterrupt:
-                    pass
-        r: engine.Result = res[0]
         processed += 1
         if r.status == "Error":
             errors += 1
         if r.status in ("Saved", "Dry run"):
             saved += r.saved
-        log(f"({i}/{len(files)}) {p}  [{mode}]  {human(r.original)} -> {human(r.new or r.original)}  "
+        log(f"({i}/{n_files}) {p}  [{mode}]  {human(r.original)} -> {human(r.new or r.original)}  "
             f"{r.status}{f' {r.saved_pct:.0f}%' if r.saved > 0 else ''}  {r.detail}")
         row.update(status=r.status, new_bytes=r.new or "", saved_bytes=r.saved, saved_pct=f"{r.saved_pct:.1f}",
                    detail=r.detail, finished=r.finished)
         rows.append(row)
-        if state_path and args.apply and r.status in DONE_STATUSES:
+        if track and r.status in DONE_STATUSES:
             record_state(state_path, p, skey(mode), r.status)
-        if cancel.is_set():
-            stopped = "stopped by Ctrl+C"
-            break
+    if cancel.is_set():
+        log("Ctrl+C - the files in progress were finished or left untouched; stopping.")
+        stopped = "stopped by Ctrl+C"
 
     engine.write_report(report, rows)
     mins = (time.monotonic() - started) / 60
@@ -482,4 +525,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()   # required for worker processes in the packaged exe
     sys.exit(main())

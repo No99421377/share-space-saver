@@ -49,6 +49,7 @@ except Exception:  # pragma: no cover
 
 import engine
 import office
+import parallel
 import pictures
 
 TIER_LABEL = {"exact": "Exact", "content": "Same content", "visual": "Looks the same", "possible": "Possible"}
@@ -75,7 +76,7 @@ def kind_label(kind: str) -> str:
 
 # =========================================================================== fingerprints
 
-@dataclass
+@dataclass(slots=True)
 class Fingerprint:
     path: str
     size: int
@@ -330,29 +331,59 @@ def basic_fingerprint(path: str) -> Fingerprint:
 # --------------------------------------------------------------------------- cache
 
 class FingerprintCache:
-    """JSON-lines cache next to the reports; an entry is valid while size + mtime match."""
+    """JSON-lines cache next to the reports; an entry is valid while size + mtime match.
+
+    Built for shares with hundreds of thousands of files:
+      * only an index (path -> position in the file) is kept in memory; an entry is read from
+        disk when it is needed, so the cache's size doesn't fill the RAM.
+      * new fingerprints are appended to the file as they are made and flushed every few
+        seconds, so a cancelled, crashed or restarted scan keeps everything done so far.
+      * the latest line for a path wins; superseded lines are dropped when the file is compacted
+        at the end of a complete scan.
+    """
+
+    FLUSH_SECONDS = 5
 
     def __init__(self, path: Optional[str] = None):
         self.path = path or os.path.join(engine.reports_dir(), "fingerprints.jsonl")
-        self.data: dict[str, dict] = {}
+        self.index: dict[str, int] = {}
         self._lines = 0
+        self._w = None                 # append handle
+        self._r = None                 # read handle
+        self._last_flush = time.monotonic()
         if os.path.exists(self.path):
             try:
-                with open(self.path, encoding="utf-8") as f:
+                with open(self.path, "rb") as f:
+                    off = 0
                     for line in f:
                         self._lines += 1
                         try:
                             e = json.loads(line)
                             if e.get("v") == CACHE_VERSION:
-                                self.data[os.path.normcase(e["path"])] = e
+                                self.index[os.path.normcase(e["path"])] = off
                         except Exception:
-                            continue
+                            pass
+                        off += len(line)
             except OSError:
                 pass
 
+    def _read(self, off: int) -> Optional[dict]:
+        try:
+            if self._w is not None:
+                self._w.flush()
+            if self._r is None:
+                self._r = open(self.path, "rb")
+            self._r.seek(off)
+            return json.loads(self._r.readline())
+        except (OSError, ValueError):
+            return None
+
     def get(self, path: str, size: int, mtime_ns: int) -> Optional[Fingerprint]:
-        e = self.data.get(os.path.normcase(path))
-        if e and e["size"] == size and e["mtime_ns"] == mtime_ns:
+        off = self.index.get(os.path.normcase(path))
+        if off is None:
+            return None
+        e = self._read(off)
+        if e and e.get("size") == size and e.get("mtime_ns") == mtime_ns:
             try:
                 return Fingerprint(**e)
             except TypeError:
@@ -360,80 +391,165 @@ class FingerprintCache:
         return None
 
     def put(self, fp: Fingerprint):
-        self.data[os.path.normcase(fp.path)] = asdict(fp)
-
-    def save(self):
         try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                for e in self.data.values():
-                    f.write(json.dumps(e) + "\n")
-            os.replace(tmp, self.path)
+            if self._w is None:
+                self._w = open(self.path, "ab")
+            line = (json.dumps(asdict(fp)) + "\n").encode("utf-8")
+            off = self._w.seek(0, 2)
+            self._w.write(line)
+            self.index[os.path.normcase(fp.path)] = off
+            self._lines += 1
+            if time.monotonic() - self._last_flush > self.FLUSH_SECONDS:
+                self._w.flush()
+                self._last_flush = time.monotonic()
         except OSError:
             pass
 
+    def save(self, compact: bool = True):
+        """Flush; with compact, rewrite the file without superseded lines when it has grown a lot."""
+        try:
+            if self._w is not None:
+                self._w.flush()
+        except OSError:
+            pass
+        if compact and self._lines > len(self.index) * 1.3 + 1000:
+            try:
+                tmp = self.path + ".tmp"
+                new_index = {}
+                with open(tmp, "wb") as out:
+                    for key, off in self.index.items():
+                        e = self._read(off)
+                        if e is None:
+                            continue
+                        new_index[key] = out.tell()
+                        out.write((json.dumps(e) + "\n").encode("utf-8"))
+                self.close()
+                os.replace(tmp, self.path)
+                self.index, self._lines = new_index, len(new_index)
+            except OSError:
+                pass
+        self.close()
 
-def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache: Optional[FingerprintCache] = None):
-    """Fingerprint every file, doing expensive work only where it can matter."""
+    def close(self):
+        for h in (self._w, self._r):
+            try:
+                if h is not None:
+                    h.close()
+            except OSError:
+                pass
+        self._w = self._r = None
+
+
+# --------------------------------------------------------------------------- parallel tasks
+# These run in worker processes (see parallel.py), one file per call.
+
+def _fp_task(job):
+    path, visual, cached = job
+    cancel = parallel.cancel_event()
+    fp = Fingerprint(**cached) if cached else basic_fingerprint(path)
+    if visual and not fp.visual_done and not fp.error:
+        try:
+            visual_fingerprint(fp, cancel)
+        except engine.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            fp.error = fp.error or f"render: {type(e).__name__}"
+    return fp
+
+
+def _sha_task(path):
+    return sha256_file(path, parallel.cancel_event())
+
+
+def _content_task(job):
+    path, kind = job
+    cancel = parallel.cancel_event()
+    if office.is_office(kind):
+        return office.content_hash(path, kind, cancel)
+    if kind == "pdf":
+        with pikepdf.open(path) as pdf:
+            return content_hash(pdf, cancel)
+    return pictures.pixel_hash(path, cancel)
+
+
+def fingerprint_all(paths: list, visual: bool, cancel=None, progress=None, cache: Optional[FingerprintCache] = None,
+                    workers: int = 1):
+    """Fingerprint every file, doing expensive work only where it can matter, on `workers` processes."""
     cache = cache or FingerprintCache()
     prog = progress or (lambda *a: None)
     fps: dict[str, Fingerprint] = {}
-    n = len(paths)
-    for i, p in enumerate(paths, 1):
-        _cancelled(cancel)
-        prog("Fingerprinting", i, n, p)
-        try:
-            st = os.stat(p)
-        except OSError:
-            continue
-        fp = cache.get(p, st.st_size, st.st_mtime_ns) or basic_fingerprint(p)
-        if visual and not fp.visual_done and not fp.error:
+    finished = False
+
+    def stop_if_cancelled(res=None):
+        if isinstance(res, engine.Cancelled) or (cancel is not None and cancel.is_set()):
+            raise engine.Cancelled()
+
+    try:
+        n = len(paths)
+        done = 0
+        jobs = []
+        for p in paths:                       # what the cache already knows needs no worker
+            _cancelled(cancel)
             try:
-                visual_fingerprint(fp, cancel)
-            except engine.Cancelled:
-                raise
-            except Exception as e:  # noqa: BLE001
-                fp.error = fp.error or f"render: {type(e).__name__}"
-        fps[p] = fp
-        cache.put(fp)
-
-    # full hashes only where sizes collide
-    by_size: dict[int, list] = {}
-    for fp in fps.values():
-        by_size.setdefault(fp.size, []).append(fp)
-    todo = [fp for g in by_size.values() if len(g) > 1 for fp in g if not fp.sha256]
-    for i, fp in enumerate(todo, 1):
-        prog("Comparing identical sizes", i, len(todo), fp.path)
-        try:
-            fp.sha256 = sha256_file(fp.path, cancel)
-            cache.put(fp)
-        except OSError:
-            pass
-
-    # content hashes only where the cheap structural signature collides
-    by_quick: dict[str, list] = {}
-    for fp in fps.values():
-        if fp.quick:
-            by_quick.setdefault(fp.quick, []).append(fp)
-    todo = [fp for g in by_quick.values() if len(g) > 1 for fp in g if not fp.content]
-    for i, fp in enumerate(todo, 1):
-        prog("Comparing page content" if fp.kind == "pdf" else "Comparing document content"
-             if office.is_office(fp.kind) else "Comparing pixels", i, len(todo), fp.path)
-        try:
-            if office.is_office(fp.kind):
-                fp.content = office.content_hash(fp.path, fp.kind, cancel)
-            elif fp.kind == "pdf":
-                with pikepdf.open(fp.path) as pdf:
-                    fp.content = content_hash(pdf, cancel)
+                st = os.stat(p)
+            except OSError:
+                n -= 1
+                continue
+            fp = cache.get(p, st.st_size, st.st_mtime_ns)
+            if fp is not None and (fp.visual_done or not visual or fp.error):
+                fps[p] = fp
+                done += 1
+                if done % 500 == 0:
+                    prog("Fingerprinting (remembered)", done, n, p)
             else:
-                fp.content = pictures.pixel_hash(fp.path, cancel)
-            cache.put(fp)
-        except engine.Cancelled:
-            raise
-        except Exception:
-            pass
-    cache.save()
-    return fps
+                jobs.append((p, visual, asdict(fp) if fp is not None else None))
+        for (p, _, _), res in parallel.run(_fp_task, jobs, workers, cancel):
+            stop_if_cancelled(res)
+            if isinstance(res, Exception):
+                try:
+                    st = os.stat(p)
+                    res = Fingerprint(path=p, size=st.st_size, mtime_ns=st.st_mtime_ns,
+                                      error=f"{type(res).__name__}: {res}"[:200])
+                except OSError:
+                    continue
+            fps[p] = res
+            cache.put(res)
+            done += 1
+            prog("Fingerprinting", done, n, p)
+        stop_if_cancelled()
+
+        # full hashes only where sizes collide
+        by_size: dict[int, list] = {}
+        for fp in fps.values():
+            by_size.setdefault(fp.size, []).append(fp)
+        todo = {fp.path: fp for g in by_size.values() if len(g) > 1 for fp in g if not fp.sha256}
+        for k, (p, res) in enumerate(parallel.run(_sha_task, list(todo), workers, cancel), 1):
+            stop_if_cancelled(res)
+            prog("Comparing identical sizes", k, len(todo), p)
+            if isinstance(res, str):
+                todo[p].sha256 = res
+                cache.put(todo[p])
+        stop_if_cancelled()
+
+        # content hashes only where the cheap structural signature collides
+        by_quick: dict[str, list] = {}
+        for fp in fps.values():
+            if fp.quick:
+                by_quick.setdefault(fp.quick, []).append(fp)
+        todo = {fp.path: fp for g in by_quick.values() if len(g) > 1 for fp in g if not fp.content}
+        jobs = [(p, fp.kind) for p, fp in todo.items()]
+        for k, ((p, kind), res) in enumerate(parallel.run(_content_task, jobs, workers, cancel), 1):
+            stop_if_cancelled(res)
+            prog("Comparing page content" if kind == "pdf" else "Comparing document content"
+                 if office.is_office(kind) else "Comparing pixels", k, len(todo), p)
+            if isinstance(res, str):
+                todo[p].content = res
+                cache.put(todo[p])
+        stop_if_cancelled()
+        finished = True
+        return fps
+    finally:
+        cache.save(compact=finished)
 
 
 # =========================================================================== grouping
@@ -466,13 +582,20 @@ class DupGroup:
     edges: list              # [Edge]
     keeper: str = ""
     acl_differs: bool = False
+    _rel_cache: dict = field(default_factory=dict, repr=False, compare=False)   # keeper -> relations
 
     def member(self, path) -> Member:
         return next(m for m in self.members if m.path == path)
 
     def relations(self, keeper: Optional[str] = None) -> dict:
-        """Strongest path (max of min confidence) from the keeper to every member."""
+        """Strongest path (max of min confidence) from the keeper to every member (remembered per keeper)."""
         keeper = keeper or self.keeper
+        hit = self._rel_cache.get(keeper)
+        if hit is None:
+            hit = self._rel_cache[keeper] = self._relations(keeper)
+        return hit
+
+    def _relations(self, keeper: str) -> dict:
         adj: dict[str, list] = {}
         for e in self.edges:
             adj.setdefault(e.a, []).append((e.b, e))
