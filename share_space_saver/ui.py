@@ -311,8 +311,7 @@ class ScrollFrame(ttk.Frame):
         self._step = int(40 * scale_of(master))
         self.viewport.bind("<Configure>", lambda e: self._update(), add="+")
         self.inner.bind("<Configure>", lambda e: self._update(), add="+")
-        self.bind("<Enter>", lambda e: self.bind_all("<MouseWheel>", self._wheel), add="+")
-        self.bind("<Leave>", lambda e: self.unbind_all("<MouseWheel>"), add="+")
+        _install_wheel(self)
 
     def _update(self):
         vh = self.viewport.winfo_height()
@@ -349,10 +348,34 @@ class ScrollFrame(ttk.Frame):
 
     def _wheel(self, e):
         if self._sb:
-            w = self.winfo_containing(e.x_root, e.y_root)
-            if isinstance(w, (ttk.Combobox, ttk.Spinbox)):
-                return
             self._scroll_to(self._off - int(e.delta / 120) * self._step)
+
+
+_wheel_roots: set = set()
+
+
+def _install_wheel(widget):
+    """One mouse-wheel handler for the whole window: it scrolls the ScrollFrame under the pointer.
+    (Binding the wheel when the pointer *enters* a page missed the page the window opened on, any page
+    shown under a pointer that was already there, and stopped working over cards.)"""
+    root = widget.winfo_toplevel()
+    if str(root) in _wheel_roots:
+        return
+    _wheel_roots.add(str(root))
+
+    def on_wheel(e):
+        try:
+            w = root.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):      # pointer over a popup list or a destroyed widget
+            return
+        while w is not None:
+            if isinstance(w, (ttk.Treeview, tk.Text, tk.Listbox, ttk.Combobox, ttk.Spinbox, tk.Canvas)):
+                return                      # it scrolls (or changes value) by itself
+            if isinstance(w, ScrollFrame):
+                w._wheel(e)
+                return
+            w = w.master
+    root.bind_all("<MouseWheel>", on_wheel, add="+")
 
 
 class Pivot(ttk.Frame):

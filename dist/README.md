@@ -1,4 +1,4 @@
-# Share Space Saver 3.5.3
+# Share Space Saver 3.5.4
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -107,10 +107,12 @@ Select a row and **How to fix it** (under the table) shows the choices for that 
 | A name that isn't allowed or may cause problems (characters, spaces, reserved names, `#` `%` `;`, Mac characters, trailing period) | The suggested name · alternatives (characters replaced with `-`, removed, or a space; for reserved names `CON_.txt` or `CON file.txt`) · **your own name**, checked as you type (it says if the name still isn't allowed) · leave it |
 | `.tmp`, `desktop.ini`, `.DS_Store`, `~$` lock files | Move to the quarantine folder · leave it |
 | Blocked file type | Zip it: a `.zip` with the same name goes in its place, with the original's date, and the original goes to quarantine · move it to quarantine · leave it |
-| Path too long (SharePoint, synced PC or Office) | **Shorten one of its folders**: pick the folder (the longest is suggested) and type a shorter name. It shows the new length, and every long path inside that folder is fixed by the same rename · rename the file itself · leave it |
+| Path too long (SharePoint, synced PC or Office) | **Suggested:** shorter names for the longest folders on the path, cut at a word break, just enough to fit within 400 characters on SharePoint and, when the synced-PC check is on, within 260 (218 for Office files) once synced. A folder shared by many long paths gets one rename that fixes all of them, and ticking a long path ticks every rename it needs. Or **shorten one of its folders** yourself: pick the folder and type a shorter name. It shows the new length · rename the file itself · leave it |
 | Folder links, `.pst`, OneNote, folders it can't read | No automatic fix; the advice is shown |
 
 Only one fix is kept per item: if a file is both a `~$` lock file and has a `#` in its name, moving it out wins.
+
+**Quarantine folder**: set it in the *Fixes* card on the check page, as a full path or just a name (a name on its own goes next to the checked folder, or inside it for a drive or share root). Left empty, you're asked the first time a fix needs it. This folder, and any quarantine folder this app made, is left out of later checks, so moved files don't come back as long paths.
 
 **Before applying**, a summary says how many files and folders will be renamed, moved or zipped, and warns that renaming changes paths: shortcuts, mapped favourites and links inside other documents (for example Excel formulas that point at another workbook) that use the old names stop working.
 
@@ -125,7 +127,7 @@ ShareSpaceSaverCLI sharepoint <folder> [--target URL] [--include-folder-name] [-
                               [--fix names|all [--quarantine DIR] [--apply]] [--exclude DIR]...
 ShareSpaceSaverCLI restore    <..._fixes.csv>                                      (undo fixes)
 ```
-- `--fix names` renames items to the suggested names. `--fix all` also moves `.tmp`, `~$` and `desktop.ini` files to `--quarantine` and zips blocked types. Long paths are never fixed from the command line, because they need a person to choose a shorter name.
+- `--fix names` renames items to the suggested names. `--fix all` also moves `.tmp`, `~$` and `desktop.ini` files to `--quarantine` and zips blocked types. Long paths aren't fixed from the command line: check the suggested shorter names in the app first.
 - Without `--apply` it only lists what it would do. With `--apply` it writes the record of changes next to the report (`..._fixes.csv`), then checks the folder again.
 - Exit codes: `0` nothing will fail · `6` some items will fail · `1` some fixes could not be done · `2` bad arguments (for example `--fix all` without `--quarantine`) · `3` folder not found · `4` stopped.
 

@@ -94,6 +94,7 @@ class Result:
     seconds: float = 0.0
     report: str = ""
     skipped: list = field(default_factory=list)    # this app's own folders that were left out
+    sync_checked: bool = True                      # the synced-PC path length check was on
 
     def count(self, sev):
         return sum(1 for i in self.issues if i.severity == sev)
@@ -220,7 +221,7 @@ def check(root: str, opts: Options | None = None, cancel=None, progress=None) ->
     if opts.include_root_name:
         sync_root += "\\" + os.path.basename(root.rstrip("\\/"))
     blocked = {("." + e.strip().lstrip(".*").lower()) for e in opts.blocked_ext if e.strip().lstrip(".*")}
-    res = Result(root=root, prefix=prefix, issues=[])
+    res = Result(root=root, prefix=prefix, issues=[], sync_checked=opts.check_sync)
     skip = {os.path.normcase(os.path.abspath(x.strip().strip('"'))) for x in opts.exclude if x and x.strip()}
     t0 = time.monotonic()
     seen = 0

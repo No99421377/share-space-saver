@@ -46,7 +46,7 @@ DEFAULTS = dict(folder="", recurse=True, min_mb="0", do_pdf=True, do_pics=True, 
                 mode="lossless", target_dpi="300", over_dpi="450", quality="85", gray=True,
                 min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="", workers="Automatic", last_project="",
                 sp_folder="", sp_target="", sp_root_name=False, sp_check_sync=True,
-                sp_sync_root=spcheck.DEFAULT_SYNC_ROOT, sp_hash=True, sp_blocked="")
+                sp_sync_root=spcheck.DEFAULT_SYNC_ROOT, sp_hash=True, sp_blocked="", sp_quarantine="")
 
 FILTERS = {"All matches": None, "Sure matches (Exact, Same content)": ("exact", "content"),
            "Looks the same": ("visual",), "Possible": ("possible",)}
@@ -603,6 +603,21 @@ class App(tk.Tk):
                               "name>\\<site name> - Documents. Use the longest likely user name.",
                      foreground=MUTED).pack(fill="x", pady=(2, 0))
 
+        cq = Card(inner, "Fixes")
+        cq.pack(fill="x", pady=(0, 10))
+        ttk.Label(cq, text="Quarantine folder (where fixes move temporary files and the originals of zipped "
+                           "files)").pack(anchor="w", pady=(4, 2))
+        rq = ttk.Frame(cq)
+        rq.pack(fill="x")
+        ttk.Entry(rq, textvariable=V["sp_quarantine"], style="Fast.TEntry").pack(side="left", fill="x", expand=True)
+        ttk.Button(rq, text="Browse…", command=lambda: self._pick_dir("sp_quarantine", "Quarantine folder")).pack(
+            side="left", padx=(8, 0))
+        self.sp_q_hint = ui.WrapLabel(cq, text="", foreground=MUTED)
+        self.sp_q_hint.pack(fill="x", pady=(2, 0))
+        for k in ("sp_quarantine", "sp_folder"):
+            V[k].trace_add("write", lambda *a: self._sp_q_hint())
+        self._sp_q_hint()
+
         c3 = Card(inner, "Other checks")
         c3.pack(fill="x", pady=(0, 10))
         ttk.Checkbutton(c3, text="Warn about # and % in names (turn off if your tenant allows them)",
@@ -628,6 +643,27 @@ class App(tk.Tk):
         self.sp_res = None
         return page
 
+    def _sp_quarantine_path(self, root: str) -> str:
+        """The quarantine folder set on the check page, as a full path. A name on its own goes where the
+        suggested quarantine would go: next to the checked folder (inside it for a drive or share root)."""
+        q = self.v["sp_quarantine"].get().strip().strip('"')
+        if q and not os.path.isabs(q) and root:
+            q = os.path.join(os.path.dirname(engine.suggested_quarantine(root)), q)
+        return os.path.normpath(q) if q else ""
+
+    def _sp_q_hint(self):
+        q = self.v["sp_quarantine"].get().strip()
+        folder = self.v["sp_folder"].get().strip().strip('"')
+        if q:
+            full = self._sp_quarantine_path(folder) if folder else q
+            self.sp_q_hint.config(text=(f"Will be: {full}" if full != q else "")
+                                  + ("   ·   " if full != q else "")
+                                  + "A name on its own goes next to the checked folder (inside it for a drive or share root). A folder inside the checked "
+                                    "folder is fine: it's left out of the check. Created when first needed.")
+        else:
+            self.sp_q_hint.config(text="Empty: you'll be asked when a fix needs it, with this suggestion: "
+                                       + (engine.suggested_quarantine(folder) if folder else "(choose a folder first)"))
+
     def _sp_where(self):
         prefix, guessed = spcheck.library_prefix(self.v["sp_target"].get())
         folder = self.v["sp_folder"].get().strip().strip('"').rstrip("\\/")
@@ -648,7 +684,7 @@ class App(tk.Tk):
                     check_sync=self.v["sp_check_sync"].get(), hash_percent=self.v["sp_hash"].get(),
                     blocked_ext=[x for x in self.v["sp_blocked"].get().replace(";", ",").replace(" ", ",").split(",")
                                  if x.strip()],
-                    exclude=[self.v["quarantine"].get(), self.v["backup"].get()])
+                    exclude=[self._sp_quarantine_path(self.v["sp_folder"].get().strip().strip('"')), self.v["quarantine"].get(), self.v["backup"].get()])
 
     def _sp_run(self, rerun: bool = False):
         if rerun and getattr(self, "sp_root", "") and os.path.isdir(self.sp_root):
@@ -771,6 +807,10 @@ class App(tk.Tk):
             if f and (i.path not in self.sp_fix or
                       self._FIX_RANK[f.action] < self._FIX_RANK[self.sp_fix[i.path].action]):
                 self.sp_fix[i.path] = f
+        planned = {p: f.new_name for p, f in self.sp_fix.items() if f and f.action == spfix.RENAME}
+        long_fixes, via = spfix.suggest_long(res.issues, res.root, planned, sync=res.sync_checked)
+        self.sp_fix.update(long_fixes)
+        self.sp_via = {ip: p for ip, p in via.items() if p != ip}
         fail, warn, note = (res.count(s) for s in spcheck.SEVERITIES)
         self.sp_title.config(text=("Ready to move - nothing will fail" if not fail else
                                    f"{fail:,} item(s) will fail to upload or sync")
@@ -790,7 +830,7 @@ class App(tk.Tk):
         self.sp_t_warn.set(f"{warn:,}", (", ".join(f"{p} ({probs[p]:,})" for p in probs if p in warns)[:140] or "None")
                            + (f"  ·  {note:,} notes" if note else ""))
         opts = ["Everything", f"{spcheck.FAIL} ({fail:,})", f"{spcheck.WARN} ({warn:,})", f"{spcheck.NOTE} ({note:,})",
-                f"Has a suggested fix ({len(self.sp_fix):,} items)"]
+                f"Has a suggested fix ({sum(1 for i in res.issues if i.path in self.sp_fix or i.path in self.sp_via):,})"]
         opts += [f"{p} ({n:,})" for p, n in probs.items()]
         self.sp_filter.config(values=opts)
         self.sp_filter.set(opts[1] if fail else opts[0])
@@ -815,21 +855,51 @@ class App(tk.Tk):
             return "Leave as it is"
         if f is None:
             return i.fix
-        if key != i.path and i.problem in spfix.LONG_PROBLEMS:
-            n, limit = self._sp_new_len(i, key, f.new_name)
-            return (f"Shorten folder '{os.path.basename(key)}' to '{f.new_name}' → {n} characters"
+        if i.problem in spfix.LONG_PROBLEMS and f.action == spfix.RENAME:
+            n, limit, others = self._sp_len_after(i)
+            what = (f"Shorten folder '{os.path.basename(key)}' to '{f.new_name}'" if key != i.path
+                    else f"Rename to: {f.new_name}")
+            return (what + (f" (+{others} more)" if others else "") + f" → {n} characters"
                     + (" ✓" if n <= limit else f" (still {n - limit} too many)"))
         if f.action == spfix.RENAME:
             return f"Rename to: {f.new_name}"
         return "Move to quarantine" if f.action == spfix.QUARANTINE else "Zip it (original to quarantine)"
 
+    def _sp_len_after(self, i):
+        """(length once every planned rename on its path is made, the limit, how many other renames help)."""
+        cur, limit = spfix.long_value(i)
+        segs = i.rel.split("/")
+        key = self._sp_key(i)
+        n, others = cur, 0
+        for k in range(len(segs)):
+            p = os.path.join(self.sp_root, *segs[:k + 1])
+            f = self.sp_fix.get(p)
+            if f and f.action == spfix.RENAME:
+                n -= len(segs[k]) - len(f.new_name)
+                others += p != key
+        return n, limit, others
+
     def _sp_new_len(self, i, folder, new_name):
         cur, limit = spfix.long_value(i)
         return cur - len(os.path.basename(folder.rstrip("\\/"))) + len(new_name), limit
 
-    def _sp_values(self, i):
+    def _sp_keys(self, i) -> set:
+        """Every fix a row's tick stands for: its own (or its folder's) fix, plus - for a long path - every
+        other rename planned along the path, since together they make it fit."""
         key = self._sp_key(i)
-        tick = ("☑" if key in self.sp_tick else "☐") if key and self.sp_fix.get(key) else ""
+        keys = {key} if key and self.sp_fix.get(key) else set()
+        if keys and i.problem in spfix.LONG_PROBLEMS:
+            segs = i.rel.split("/")
+            for k in range(len(segs)):
+                p = os.path.join(self.sp_root, *segs[:k + 1])
+                f = self.sp_fix.get(p)
+                if f and f.action == spfix.RENAME:
+                    keys.add(p)
+        return keys
+
+    def _sp_values(self, i):
+        keys = self._sp_keys(i)
+        tick = ("☑" if keys <= self.sp_tick else "☐") if keys else ""
         folder, _, name = i.rel.rpartition("/")
         return (tick, i.severity, i.problem, (name or i.rel) + ("\\" if i.is_dir else ""), i.detail,
                 self._sp_fix_text(i), folder.replace("/", "\\") or "(top)")
@@ -874,6 +944,9 @@ class App(tk.Tk):
         """Redraw the rows whose fix is one of these keys."""
         keys = set(keys)
         paths = set(keys) | {p for p, k in self.sp_via.items() if k in keys}
+        if any(self.sp_fix.get(k) and self.sp_fix[k].is_dir for k in keys):
+            # a folder rename changes the length (and tick) of every long path below it
+            paths |= {i.path for i in self._sp_rows.values() if i.problem in spfix.LONG_PROBLEMS}
         texts = []
         for p in paths:
             for iid in self._sp_iids.get(p, ()):
@@ -898,18 +971,20 @@ class App(tk.Tk):
                 return "break"
 
     def _sp_toggle(self, iids):
-        keys = {self._sp_key(self._sp_rows[iid]) for iid in iids if iid in self._sp_rows}
-        keys = {k for k in keys if k and self.sp_fix.get(k)}
+        keys = set()
+        for iid in iids:
+            if iid in self._sp_rows:
+                keys |= self._sp_keys(self._sp_rows[iid])
         if not keys:
             return
-        on = not all(k in self.sp_tick for k in keys)
+        on = not keys <= self.sp_tick
         for k in keys:
             (self.sp_tick.add if on else self.sp_tick.discard)(k)
         self._sp_refresh(keys)
 
     def _sp_match(self, i, choice, needle) -> bool:
         if choice == "Has a suggested fix":
-            if i.path not in self.sp_fix:
+            if i.path not in self.sp_fix and i.path not in self.sp_via:
                 return False
         elif choice != "Everything" and i.severity != choice and i.problem != choice:
             return False
@@ -921,8 +996,10 @@ class App(tk.Tk):
         choice, needle = getattr(self, "_sp_applied", ("Everything", ""))
         if not self.sp_res:
             return
-        keys = {self._sp_key(i) for i in self.sp_res.issues if self._sp_match(i, choice, needle)}
-        keys = {k for k in keys if k and self.sp_fix.get(k)}
+        keys = set()
+        for i in self.sp_res.issues:
+            if self._sp_match(i, choice, needle):
+                keys |= self._sp_keys(i)
         before = set(self.sp_tick)
         if on:
             self.sp_tick |= keys
@@ -1138,9 +1215,11 @@ class App(tk.Tk):
                             self.sp_via[x.path] = folder
                             changed.add(x.path)
                             under += 1
+                n2, limit, others = self._sp_len_after(i) if folder in self.sp_fix else (n2, limit, 0)
                 fits = n2 <= limit
                 msg = (f"{'✓' if fits else '✗'} {n2} characters{' - fits' if fits else f' - still {n2 - limit} too many'}"
-                       f"  ·  renames folder {folder_rel!r}" + ("  ·  ticked" if apply else ""))
+                       + (f" (with {others} other rename{'s' if others != 1 else ''} on its path)" if others else "")
+                       + f"  ·  renames folder {folder_rel!r}" + ("  ·  ticked" if apply else ""))
                 colour = ok_c if fits else "#9A6700"
             else:
                 msg, colour = why, bad_c
@@ -1148,6 +1227,11 @@ class App(tk.Tk):
             if old_key:
                 changed.add(old_key)
             changed.add(i.path)
+            key = self._sp_key(i)
+            if i.problem in spfix.LONG_PROBLEMS and key in self.sp_tick:
+                keys = self._sp_keys(i)          # the other renames on this path go with it
+                self.sp_tick |= keys
+                changed |= keys
             self._sp_refresh(changed)
         self._sp_status.config(text=msg, foreground=colour)
 
@@ -1158,9 +1242,13 @@ class App(tk.Tk):
         need_q = any(f.action != spfix.RENAME for f in fixes)
         quarantine = ""
         if need_q:
-            quarantine = self.v["quarantine"].get().strip() or self._ask_quarantine(self.sp_root)
+            quarantine = self._sp_quarantine_path(self.sp_root)
             if not quarantine:
-                return
+                quarantine = self._ask_quarantine(self.sp_root, store=False)
+                if not quarantine:
+                    return
+            self.v["sp_quarantine"].set(quarantine)
+            self._save_settings()
         ren_f = sum(1 for f in fixes if f.action == spfix.RENAME and not f.is_dir)
         ren_d = sum(1 for f in fixes if f.action == spfix.RENAME and f.is_dir)
         q = sum(1 for f in fixes if f.action == spfix.QUARANTINE)
@@ -1554,7 +1642,7 @@ class App(tk.Tk):
         ttk.Button(bar, text="Scan", style="Big.Accent.TButton", command=self._scan).pack(side="right")
         return page
 
-    def _ask_quarantine(self, root: str = "") -> str:
+    def _ask_quarantine(self, root: str = "", store: bool = True) -> str:
         """No quarantine folder set: offer one on the same share, or let the user pick."""
         sug = engine.suggested_quarantine(root or self.scan_root)
         ans = messagebox.askyesnocancel(
@@ -1569,7 +1657,8 @@ class App(tk.Tk):
             if not d:
                 return ""
             sug = os.path.normpath(d)
-        self.v["quarantine"].set(sug)
+        if store:
+            self.v["quarantine"].set(sug)
         return sug
 
     def _pick_dir(self, key, title):

@@ -291,3 +291,105 @@ def undo(manifest: str, progress=None) -> tuple[int, int, list[str]]:
             skipped += 1
             msgs.append(f"{old}: {type(e).__name__}: {e.strerror or e}")
     return done, skipped, msgs
+
+
+# ------------------------------------------------------------------ suggested fixes for long paths
+
+MIN_KEEP = 8      # never suggest cutting a name below this many characters
+
+
+def shorten_name(name: str, keep: int, is_dir: bool) -> str:
+    """name cut to at most `keep` characters (a file keeps its extension), at a word break when that
+    doesn't lose too much, without trailing spaces or punctuation."""
+    stem, ext = (name, "") if is_dir else os.path.splitext(name)
+    keep_stem = keep - len(ext)
+    if keep_stem >= len(stem):
+        return name
+    keep_stem = max(keep_stem, min(MIN_KEEP, len(stem)))
+    cut = stem[:keep_stem]
+    sp = cut.rfind(" ")
+    if sp >= max(MIN_KEEP, int(keep_stem * 0.6)) and sp < len(stem) and stem[sp] == " ":
+        cut = cut[:sp]
+    cut = cut.rstrip(" .-_,;(&+")
+    return (cut or stem[:MIN_KEEP]) + ext
+
+
+def suggest_long(issues, root: str, renames: dict | None = None, sync: bool = True) -> tuple[dict, dict]:
+    """Suggest shorter names so that long paths fit. For each long path the longest name on it (usually a
+    folder) is shortened just enough; a folder shared by many long paths gets one rename that fixes them
+    all. Returns ({path: Fix}, {issue path: the path whose rename mainly fixes it}).
+    renames: {path: new name} already planned (e.g. name fixes), counted in the lengths.
+    sync: also bring the path on a synced PC under 260 characters (218 for Office files), so a path
+    shortened for SharePoint doesn't turn straight into a 'long once synced' warning."""
+    names: dict = dict(renames or {})       # path -> planned name
+    is_dir: dict = {}
+    taken: dict = {}                         # parent -> planned names (lower case), to avoid clashes
+    via: dict = {}
+    long = [i for i in issues if i.problem in LONG_PROBLEMS and i.rel != "."]
+
+    def limits(i):
+        out = [(i.length, spcheck.PATH_LIMIT)]
+        if sync and i.sync:
+            office = not i.is_dir and os.path.splitext(i.path)[1].lower() in spcheck.OFFICE_EXT
+            out.append((i.sync, spcheck.OFFICE_LIMIT if office else spcheck.SYNC_LIMIT))
+        return out
+
+    long.sort(key=lambda i: max(m - lim for m, lim in limits(i)), reverse=True)
+
+    def free(parent, new, own):
+        """True when nothing else in the folder has (or will have) that name."""
+        if new.lower() in taken.get(parent, set()):
+            return False
+        p = os.path.join(parent, new)
+        return os.path.normcase(p) == os.path.normcase(own) or not os.path.lexists(_lp(p))
+
+    for i in long:
+        over = max(m - lim for m, lim in limits(i))       # how much too long, by the stricter limit
+        segs = i.rel.split("/")
+        comps = [(os.path.join(root, *segs[:k + 1]), segs[k], not (k == len(segs) - 1 and not i.is_dir))
+                 for k in range(len(segs))]
+        stuck: set = set()
+        used: list = []
+
+        def excess_now():
+            return over - sum(len(seg) - len(names.get(p, seg)) for p, seg, _ in comps)
+        excess = excess_now()
+        while excess > 0:
+            cands = [(len(names.get(p, seg)), p, seg, d) for p, seg, d in comps if p not in stuck]
+            if not cands:
+                break
+            cands.sort(key=lambda c: (c[0], c[3]), reverse=True)     # longest first; a folder on a tie
+            _, p, seg, d = cands[0]
+            now = names.get(p, seg)
+            # share the cut: bring the longest name down towards the next longest, not all the way at once
+            second = cands[1][0] if len(cands) > 1 else 0
+            cut = min(excess, max(len(now) - max(second - 1, MIN_KEEP), 1))
+            new = shorten_name(now, len(now) - cut, d)
+            parent = os.path.dirname(p)
+            n = 2
+            base = new
+            while new != now and not free(parent, new, p):   # 'Budget 2019' -> 'Budget 2019 2'
+                stem, ext = (base, "") if d else os.path.splitext(base)
+                new = f"{stem[:max(len(stem) - len(str(n)) - 1, 1)]} {n}{ext}"
+                n += 1
+            if new == now or len(new) >= len(now) or check_name(new, d)[0]:
+                stuck.add(p)
+                continue
+            if p in names:
+                taken.get(parent, set()).discard(names[p].lower())
+            names[p] = new
+            is_dir[p] = d
+            taken.setdefault(parent, set()).add(new.lower())
+            if p not in used:
+                used.append(p)
+            excess = excess_now()
+    # each long path is linked to the planned rename on it that shortens it most
+    for i in long:
+        segs = i.rel.split("/")
+        on = [os.path.join(root, *segs[:k + 1]) for k in range(len(segs))]
+        planned = [p for p in on if p in is_dir]
+        if planned:
+            via[i.path] = max(planned, key=lambda p: len(os.path.basename(p)) - len(names[p]))
+    fixes = {p: Fix(p, RENAME, n, is_dir.get(p, True)) for p, n in names.items()
+             if p in is_dir}
+    return fixes, via
