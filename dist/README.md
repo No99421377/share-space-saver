@@ -1,4 +1,4 @@
-# Share Space Saver 3.5.1
+# Share Space Saver 3.5.2
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -98,7 +98,7 @@ Nothing is changed unless you choose fixes and apply them (see *Fixing what it f
 The results table shows each item's **Name** near the start and the folder it is in at the end, so the Detail and Fix columns stay in view; scroll sideways (Shift + mouse wheel) to see long folder paths. The page has tiles for the totals, a **Show** filter (by severity or by problem), a **Path contains** filter, and *Show in folder* / *Copy path* for the selected row. Up to 20,000 rows are shown; the CSV report (saved automatically, columns `severity, problem, type, path, relative_path, detail, suggested_fix, sharepoint_path_length, size_bytes`) always has everything. A local disk is checked at roughly 10,000 items a second; a network share is slower.
 
 ### Fixing what it finds
-Each row has a box at the start when there is a fix for it. Nothing is changed until you tick fixes and click **Apply ticked fixes…**. **Tick all suggested fixes** ticks every suggested fix at once; the *Show* filter has *Has a suggested fix* to list just those.
+Each row has a box at the start when there is a fix for it. Nothing is changed until you tick fixes and click **Apply ticked fixes…**. **Tick all suggested fixes** ticks every suggested fix at once. When the list is filtered (*Show* or *Path contains*), the buttons become **Tick suggested fixes in this list** and **Untick this list** and only affect the items that match, including any beyond the first 20,000 shown. For example, choose *Show: Reserved name*, tick the list, then switch to another problem. The *Show* filter also has *Has a suggested fix*. To tick a hand-picked group, select rows with Shift-click, Ctrl-click or **Ctrl+A** and press **Space**.
 
 Select a row and **How to fix it** (under the table) shows the choices for that item. Choosing one ticks it.
 

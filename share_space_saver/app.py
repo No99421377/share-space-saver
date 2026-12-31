@@ -698,8 +698,10 @@ class App(tk.Tk):
         en.bind("<Return>", lambda e: self._sp_fill())
         ttk.Button(fl, text="Filter", command=self._sp_fill).pack(side="left", padx=(6, 0))
         tb.add(fl, space=10)
-        tb.add(ttk.Button(tb, text="Untick all", command=lambda: self._sp_tick_all(False)), right=True)
-        tb.add(ttk.Button(tb, text="Tick all suggested fixes", command=lambda: self._sp_tick_all(True)), right=True)
+        self.sp_untick_btn = tb.add(ttk.Button(tb, text="Untick all", command=lambda: self._sp_tick_all(False)),
+                                    right=True)
+        self.sp_tick_btn = tb.add(ttk.Button(tb, text="Tick all suggested fixes",
+                                             command=lambda: self._sp_tick_all(True)), right=True)
         self.sp_count = tb.add(ttk.Label(tb, text="", foreground=MUTED), right=True)
 
         cols = (("tick", "", 34, "center"), ("sev", "Severity", 120, "w"), ("prob", "Problem", 160, "w"),
@@ -716,6 +718,7 @@ class App(tk.Tk):
         self.sp_tree.tag_configure("note", foreground="#6B6B6B")
         self.sp_tree.bind("<Button-1>", self._sp_click)
         self.sp_tree.bind("<space>", lambda e: self._sp_toggle(self.sp_tree.selection()))
+        self.sp_tree.bind("<Control-a>", lambda e: (self.sp_tree.selection_set(self.sp_tree.get_children()), "break")[1])
         self.sp_tree.bind("<<TreeviewSelect>>", lambda e: self._sp_detail())
         self.sp_tree.bind("<Double-1>", lambda e: self._sp_sel() and reveal(self._sp_sel().path))
 
@@ -836,15 +839,14 @@ class App(tk.Tk):
         self._sp_rows, self._sp_iids = {}, {}
         choice = self.sp_filter.get().rsplit(" (", 1)[0]
         needle = self.sp_search.get().strip().lower()
+        self._sp_applied = (choice, needle)       # the filter the list shows (typing alone doesn't apply it)
+        filtered = choice != "Everything" or bool(needle)
+        self.sp_tick_btn.config(text="Tick suggested fixes in this list" if filtered else "Tick all suggested fixes")
+        self.sp_untick_btn.config(text="Untick this list" if filtered else "Untick all")
         shown = total = 0
         tag = {spcheck.FAIL: "fail", spcheck.WARN: "warn", spcheck.NOTE: "note"}
         for i in res.issues:
-            if choice == "Has a suggested fix":
-                if i.path not in self.sp_fix:
-                    continue
-            elif choice != "Everything" and i.severity != choice and i.problem != choice:
-                continue
-            if needle and needle not in i.rel.lower():
+            if not self._sp_match(i, choice, needle):
                 continue
             total += 1
             if shown >= self.SP_SHOW_MAX:
@@ -901,13 +903,28 @@ class App(tk.Tk):
             (self.sp_tick.add if on else self.sp_tick.discard)(k)
         self._sp_refresh(keys)
 
+    def _sp_match(self, i, choice, needle) -> bool:
+        if choice == "Has a suggested fix":
+            if i.path not in self.sp_fix:
+                return False
+        elif choice != "Everything" and i.severity != choice and i.problem != choice:
+            return False
+        return not needle or needle in i.rel.lower()
+
     def _sp_tick_all(self, on):
-        changed = set(self.sp_tick)
+        """Tick (or untick) the fixes of every row the Show / Path contains filter lets through - all of
+        them, not only the first rows on screen. With no filter, that's every fix."""
+        choice, needle = getattr(self, "_sp_applied", ("Everything", ""))
+        if not self.sp_res:
+            return
+        keys = {self._sp_key(i) for i in self.sp_res.issues if self._sp_match(i, choice, needle)}
+        keys = {k for k in keys if k and self.sp_fix.get(k)}
+        before = set(self.sp_tick)
         if on:
-            self.sp_tick = {k for k, f in self.sp_fix.items() if f}
+            self.sp_tick |= keys
         else:
-            self.sp_tick = set()
-        changed ^= self.sp_tick
+            self.sp_tick -= keys
+        changed = before ^ self.sp_tick
         if len(changed) > 2000:
             self._sp_fill()
             self._sp_update_counts()
@@ -925,7 +942,8 @@ class App(tk.Tk):
         i = self._sp_sel()
         if not i:
             self.sp_info.config(text="Select a row to see the full path and choose how to fix it. Tick the box at the "
-                                     "start of a row (or press Space) to include its fix, then Apply.")
+                                     "start of a row (or press Space) to include its fix, then Apply. Shift-click or "
+                                     "Ctrl+A selects several rows; Space ticks them all.")
             self.sp_item_btns.pack_forget()
             return
         shown = i.path if len(i.path) <= 150 else "…" + i.path[-149:]
