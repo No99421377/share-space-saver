@@ -146,6 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "automatically. A dry run unless --apply")
     sp.add_argument("--apply", action="store_true", help="with --fix: actually make the changes (undo with restore)")
     sp.add_argument("--quarantine", help="with --fix all: folder for files that are moved out")
+    sp.add_argument("--exclude", action="append", default=[], help="folder to leave out (repeatable). This app's "
+                                                                  "quarantine and project folders are always left out")
     sp.add_argument("--report", help="CSV report path (default: reports folder next to the exe)")
     sp.add_argument("--log", help="log file path (default: alongside the report)")
 
@@ -608,7 +610,8 @@ def cmd_sharepoint(args, stamp) -> int:
         return 3
     opts = spcheck.Options(target=args.target, include_root_name=args.include_folder_name, sync_root=args.sync_root,
                            check_sync=not args.no_sync_check, hash_percent=not args.allow_hash_percent,
-                           blocked_ext=[x for x in args.blocked.replace(";", ",").split(",") if x.strip()])
+                           blocked_ext=[x for x in args.blocked.replace(";", ",").split(",") if x.strip()],
+                           exclude=[args.quarantine or ""] + list(args.exclude or []))
     log(f"Checking {folder} for OneDrive / SharePoint (read only)")
     last = [0.0]
 

@@ -647,7 +647,8 @@ class App(tk.Tk):
                     sync_root=self.v["sp_sync_root"].get().strip() or spcheck.DEFAULT_SYNC_ROOT,
                     check_sync=self.v["sp_check_sync"].get(), hash_percent=self.v["sp_hash"].get(),
                     blocked_ext=[x for x in self.v["sp_blocked"].get().replace(";", ",").replace(" ", ",").split(",")
-                                 if x.strip()])
+                                 if x.strip()],
+                    exclude=[self.v["quarantine"].get(), self.v["backup"].get()])
 
     def _sp_run(self, rerun: bool = False):
         if rerun and getattr(self, "sp_root", "") and os.path.isdir(self.sp_root):
@@ -776,6 +777,9 @@ class App(tk.Tk):
                              + ("  (stopped early)" if res.stopped else ""))
         self.sp_sub.config(text=f"{res.root}  →  {res.prefix}/…   ·   longest path {res.longest} characters (limit "
                                 f"{spcheck.PATH_LIMIT})   ·   {res.seconds:.0f} s"
+                                + (f"   ·   left out {len(res.skipped):,} quarantine / backup folder(s): "
+                                   + "; ".join(res.skipped[:2]) + (" …" if len(res.skipped) > 2 else "")
+                                   if res.skipped else "")
                                 + (f"   ·   report: {res.report}" if res.report else ""))
         self.sp_t_all.set(f"{res.files + res.folders:,}", f"{res.files:,} files, {res.folders:,} folders, "
                                                            f"{human(res.bytes)}")

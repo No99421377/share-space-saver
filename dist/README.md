@@ -1,4 +1,4 @@
-# Share Space Saver 3.5.2
+# Share Space Saver 3.5.3
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -83,7 +83,7 @@ ShareSpaceSaverCLI project status <dest>
 `sync` exits with 0 when all went well, 1 if some files had errors (they're retried next time), 4 if it was stopped early (time limit or Ctrl+C), and 5 if deleted files were held back (source offline, or more than 10% needing `--allow-mass-remove`).
 
 ## OneDrive / SharePoint check
-The check itself is read only. It walks the folder (never following junctions or symbolic links) and lists every file and folder that **will fail** to upload or sync, **may cause problems**, or is worth a **note**, with a suggested fix for each. The rules follow Microsoft's *Restrictions and limitations in OneDrive and SharePoint*.
+The check itself is read only. It walks the folder (never following junctions or symbolic links, and leaving out this app's own quarantine, backup and project folders, so files you moved to a quarantine inside the folder don't show up again) and lists every file and folder that **will fail** to upload or sync, **may cause problems**, or is worth a **note**, with a suggested fix for each. The rules follow Microsoft's *Restrictions and limitations in OneDrive and SharePoint*.
 
 Nothing is changed unless you choose fixes and apply them (see *Fixing what it finds*).
 
@@ -122,7 +122,7 @@ From the command line:
 ```
 ShareSpaceSaverCLI sharepoint <folder> [--target URL] [--include-folder-name] [--sync-root PATH] [--no-sync-check]
                               [--allow-hash-percent] [--blocked .exe,.bat] [--report file.csv] [--log file.log]
-                              [--fix names|all [--quarantine DIR] [--apply]]
+                              [--fix names|all [--quarantine DIR] [--apply]] [--exclude DIR]...
 ShareSpaceSaverCLI restore    <..._fixes.csv>                                      (undo fixes)
 ```
 - `--fix names` renames items to the suggested names. `--fix all` also moves `.tmp`, `~$` and `desktop.ini` files to `--quarantine` and zips blocked types. Long paths are never fixed from the command line, because they need a person to choose a shorter name.

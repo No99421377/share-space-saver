@@ -35,6 +35,10 @@ SYNC_LIMIT = 260
 OFFICE_LIMIT = 218
 SIZE_LIMIT = 250 * 1024 ** 3
 SYNC_ITEMS = 300_000
+# folders this app makes (quarantine runs, the suggested quarantine folder, SharePoint fixes runs, the
+# project folder): never checked - they aren't meant to be moved, and copies of the folder tree inside
+# them would show up as long paths
+APP_FOLDERS = engine.QUARANTINE_PREFIXES + ("SharePoint fixes 20", "Share Space Saver project")
 
 BAD_CHARS = set('"*:<>?/\\|')
 RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(10)} | {f"lpt{i}" for i in range(10)}
@@ -72,6 +76,7 @@ class Options:
     check_sync: bool = True
     hash_percent: bool = True        # warn about # and %
     blocked_ext: list = field(default_factory=list)   # extra extensions the organisation blocks
+    exclude: list = field(default_factory=list)       # folders to leave out (quarantine, backup)
 
 
 @dataclass
@@ -88,6 +93,7 @@ class Result:
     stopped: bool = False
     seconds: float = 0.0
     report: str = ""
+    skipped: list = field(default_factory=list)    # this app's own folders that were left out
 
     def count(self, sev):
         return sum(1 for i in self.issues if i.severity == sev)
@@ -215,6 +221,7 @@ def check(root: str, opts: Options | None = None, cancel=None, progress=None) ->
         sync_root += "\\" + os.path.basename(root.rstrip("\\/"))
     blocked = {("." + e.strip().lstrip(".*").lower()) for e in opts.blocked_ext if e.strip().lstrip(".*")}
     res = Result(root=root, prefix=prefix, issues=[])
+    skip = {os.path.normcase(os.path.abspath(x.strip().strip('"'))) for x in opts.exclude if x and x.strip()}
     t0 = time.monotonic()
     seen = 0
     issues = res.issues
@@ -250,6 +257,9 @@ def check(root: str, opts: Options | None = None, cancel=None, progress=None) ->
                     link = is_dir and engine.is_folder_link(e) or (not is_dir and e.is_symlink())
                 except OSError:
                     is_dir, link = False, False
+                if is_dir and (e.name.startswith(APP_FOLDERS) or os.path.normcase(full) in skip):
+                    res.skipped.append(full)       # quarantine, project and backup folders made by this app
+                    continue
                 top = not rel_d and depth == 0 and not opts.include_root_name
                 found = name_issues(e.name, is_dir, top, opts)
                 spl = len(base + rel)
@@ -350,6 +360,9 @@ def summary_lines(res: Result) -> list[str]:
            f"SharePoint path used: {res.prefix or '(none)'}/...",
            f"Longest path on SharePoint: {res.longest} characters (limit {PATH_LIMIT})",
            f"{fail:,} will fail, {warn:,} may cause problems, {note:,} notes"]
+    if res.skipped:
+        out.insert(1, f"Left out {len(res.skipped):,} quarantine / backup folder(s): "
+                      + "; ".join(res.skipped[:3]) + (" ..." if len(res.skipped) > 3 else ""))
     for prob, n in res.problems().items():
         out.append(f"  {n:>8,}  {prob}")
     return out
