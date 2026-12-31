@@ -703,13 +703,14 @@ class App(tk.Tk):
         self.sp_count = tb.add(ttk.Label(tb, text="", foreground=MUTED), right=True)
 
         cols = (("tick", "", 34, "center"), ("sev", "Severity", 120, "w"), ("prob", "Problem", 160, "w"),
-                ("item", "File or folder", 340, "w"), ("detail", "Detail", 300, "w"), ("fix", "Fix", 280, "w"))
+                ("item", "Name", 220, "w"), ("detail", "Detail", 300, "w"), ("fix", "Fix", 260, "w"),
+                ("folder", "In folder", 300, "w"))
         f, self.sp_tree = ui.table(page, dict(columns=[c[0] for c in cols], show="headings", selectmode="extended"))
         f.pack(fill="both", expand=True)
         for cid, head, w, anc in cols:
             self.sp_tree.heading(cid, text=head)
             self.sp_tree.column(cid, width=self.px(w), minwidth=self.px(min(w, 34 if cid == "tick" else 90)), anchor=anc,
-                                stretch=cid in ("item", "detail", "fix"))
+                                stretch=cid in ("detail", "fix", "folder"))
         self.sp_tree.tag_configure("fail", foreground="#C42B1C")
         self.sp_tree.tag_configure("warn", foreground="#9A6700")
         self.sp_tree.tag_configure("note", foreground="#6B6B6B")
@@ -822,7 +823,9 @@ class App(tk.Tk):
     def _sp_values(self, i):
         key = self._sp_key(i)
         tick = ("☑" if key in self.sp_tick else "☐") if key and self.sp_fix.get(key) else ""
-        return (tick, i.severity, i.problem, i.rel + ("\\" if i.is_dir else ""), i.detail, self._sp_fix_text(i))
+        folder, _, name = i.rel.rpartition("/")
+        return (tick, i.severity, i.problem, (name or i.rel) + ("\\" if i.is_dir else ""), i.detail,
+                self._sp_fix_text(i), folder.replace("/", "\\") or "(top)")
 
     def _sp_fill(self):
         res = self.sp_res
@@ -853,15 +856,26 @@ class App(tk.Tk):
         self.sp_count.config(text=(f"{total:,} shown" if shown == total else
                                    f"first {shown:,} of {total:,} shown - the report has them all"))
         self.sp_tb._schedule()
+        rows = list(self._sp_rows.values())
+        ui.fit_columns(self.sp_tree, {"prob": (i.problem for i in rows),
+                                      "item": (i.rel.rpartition("/")[2] + "\\" for i in rows),
+                                      "detail": (i.detail for i in rows),
+                                      "folder": (i.rel.rpartition("/")[0] for i in rows),
+                                      "fix": (self.sp_tree.set(iid, "fix") for iid in list(self._sp_rows)[:3000])})
         self._sp_detail()
 
     def _sp_refresh(self, keys):
         """Redraw the rows whose fix is one of these keys."""
         keys = set(keys)
         paths = set(keys) | {p for p, k in self.sp_via.items() if k in keys}
+        texts = []
         for p in paths:
             for iid in self._sp_iids.get(p, ()):
-                self.sp_tree.item(iid, values=self._sp_values(self._sp_rows[iid]))
+                v = self._sp_values(self._sp_rows[iid])
+                self.sp_tree.item(iid, values=v)
+                texts.append(v[5])
+        if texts:
+            ui.fit_columns(self.sp_tree, {"fix": texts}, grow_only=True)
         self._sp_update_counts()
 
     def _sp_update_counts(self):
@@ -1981,11 +1995,17 @@ class App(tk.Tk):
         self._busy("scan", "Scanning")
         self._start_worker(worker.scan, (root, self.v["recurse"].get(), min_bytes, tasks, exclude, self.q, self.cancel))
 
+    def _fit_shrink(self):
+        vals = [self._values(d) for d in self.rows.values()]
+        idx = {c[0]: k for k, c in enumerate(self.shrink_cols)}
+        ui.fit_columns(self.st, {c: (v[idx[c]] for v in vals) for c in ("file", "desc", "status", "saved")})
+
     def _scan_finished(self):
         self.scanned = True
         self._apply_keep_rule(quiet=True)
         self._fill_dupes()
         self._update_review()
+        self._fit_shrink()
         self._idle()
         self.nb.select(self.tab_dupes if self.scan_tasks.get("dupes") else self.tab_shrink)
         self.show("review")
@@ -2049,6 +2069,9 @@ class App(tk.Tk):
                 continue
             gi = f"g{g.gid}"
             self._insert_group(g, rel, "end", open_state.get(gi, not many))
+        members = [m.path for g in self.groups for m in g.members]
+        ui.fit_columns(t, {"#0": (os.path.basename(p) for p in members),
+                           "where": ((os.path.dirname(self._rel(p)) or ".") for p in members)}, indent=24)
 
     def _insert_group(self, g, rel, index, is_open):
         """One group's header row and member rows (used for the whole list and for one-group refreshes)."""
@@ -2514,6 +2537,9 @@ class App(tk.Tk):
             if r:
                 rt.insert("", "end", text=self._rel(r.path), tags=("err",) if r.status == "Error" else (),
                           values=("Shrink", r.status, human(r.saved) if r.saved > 0 else "", r.detail))
+        shown = [r for r in self.dup_results] + [d["r"] for d in self.rows.values() if d.get("r")]
+        ui.fit_columns(rt, {"#0": (self._rel(r.path) for r in shown), "detail": (r.detail for r in shown),
+                            "status": (r.status for r in shown)})
         self.last_report = self._autosave_report()
         has_q = bool(self.manifest) and self.v["dup_action"].get() != "delete" and not dry
         for b, on in ((self.b_quar, has_q), (self.b_undo, has_q), (self.b_report, bool(self.last_report))):
@@ -2523,6 +2549,7 @@ class App(tk.Tk):
         elif not dry and self.res_foot.has(self.b_real):
             self.res_foot.remove(self.b_real)
         self._update_review()
+        self._fit_shrink()
         self.show("results")
         if self.errors:
             messagebox.showwarning(APP, "\n".join(self.errors[:5]))

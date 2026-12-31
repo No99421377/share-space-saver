@@ -1,4 +1,4 @@
-# Share Space Saver 3.5
+# Share Space Saver 3.5.1
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -95,7 +95,7 @@ Nothing is changed unless you choose fixes and apply them (see *Fixing what it f
 
 **Path lengths** are counted the way SharePoint counts them: the decoded path from `sites/…` to the end of the file name. Paste the library or folder address from the browser into *SharePoint, Teams or OneDrive folder* (any form works: the library page, a folder view, or a sharing link), and tick *The checked folder itself becomes a folder there* if the migration will create it. Left empty, `sites/SiteName/Shared Documents` is assumed. The page shows how many of the 400 characters are used before the first file. For the synced-PC check, enter the longest likely local path, such as `C:\Users\firstname.lastname\Company Name\SiteName - Documents`. When a folder is already too long, everything inside it is listed too, marked *the folder it is in is already too long*, so you know to fix the folder rather than each file.
 
-The results page has tiles for the totals, a **Show** filter (by severity or by problem), a **Path contains** filter, and *Show in folder* / *Copy path* for the selected row. Up to 20,000 rows are shown; the CSV report (saved automatically, columns `severity, problem, type, path, relative_path, detail, suggested_fix, sharepoint_path_length, size_bytes`) always has everything. A local disk is checked at roughly 10,000 items a second; a network share is slower.
+The results table shows each item's **Name** near the start and the folder it is in at the end, so the Detail and Fix columns stay in view; scroll sideways (Shift + mouse wheel) to see long folder paths. The page has tiles for the totals, a **Show** filter (by severity or by problem), a **Path contains** filter, and *Show in folder* / *Copy path* for the selected row. Up to 20,000 rows are shown; the CSV report (saved automatically, columns `severity, problem, type, path, relative_path, detail, suggested_fix, sharepoint_path_length, size_bytes`) always has everything. A local disk is checked at roughly 10,000 items a second; a network share is slower.
 
 ### Fixing what it finds
 Each row has a box at the start when there is a fix for it. Nothing is changed until you tick fixes and click **Apply ticked fixes…**. **Tick all suggested fixes** ticks every suggested fix at once; the *Show* filter has *Has a suggested fix* to list just those.
@@ -223,7 +223,7 @@ The results page shows space freed, a line for every file, and buttons to open t
 - Toolbars and button rows wrap onto a second line.
 - Descriptions re-wrap to the space available.
 - The Scan and Run pages get a scrollbar when the window is short, and the two Run cards stack when it's narrow. The bottom buttons always stay visible.
-- Tables get scrollbars instead of clipping columns.
+- Tables get scrollbars instead of clipping columns: columns widen to fit long names and paths, and you can scroll sideways with the scrollbar or **Shift + mouse wheel**.
 - The animation shrinks to fit.
 
 While you drag a window edge, the frame follows the mouse straight away and the content re-arranges itself a moment after you pause. That keeps dragging smooth even with the full theme.

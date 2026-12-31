@@ -427,4 +427,31 @@ def table(parent, tree_kw: dict) -> tuple[ttk.Frame, ttk.Treeview]:
     xs.grid(row=1, column=0, sticky="ew")
     f.rowconfigure(0, weight=1)
     f.columnconfigure(0, weight=1)
+    # Shift + mouse wheel scrolls sideways (as in Explorer and Excel)
+    tv.bind("<Shift-MouseWheel>", lambda e: (tv.xview_scroll(-60 if e.delta > 0 else 60, "units"), "break")[1])
     return f, tv
+
+
+def fit_columns(tv: ttk.Treeview, texts: dict, cap: int = 3000, grow_only: bool = False, indent: int = 0):
+    """Widen columns to fit their longest text, so long paths scroll sideways instead of being cut off.
+    texts: {column id: iterable of the strings shown in it}. A column never gets narrower than the width it
+    was created with, nor wider than `cap` px (unscaled). Its minimum width is set to the same value: a
+    stretching column then can't be squeezed below its content, and the horizontal scrollbar appears.
+    indent: extra px for the tree column (#0) of a tree with child rows."""
+    import tkinter.font as tkfont
+    st = ttk.Style(tv)
+    try:
+        font = tkfont.Font(root=tv, font=st.lookup("Treeview", "font") or "TkDefaultFont")
+    except tk.TclError:
+        font = tkfont.nametofont("TkDefaultFont")
+    s = scale_of(tv)
+    base = tv.__dict__.setdefault("_base_widths", {})
+    for col, items in texts.items():
+        if col not in base:
+            base[col] = int(tv.column(col, "width"))
+        longest = sorted((t for t in items if t), key=len, reverse=True)[:30]
+        need = max([font.measure(t) for t in longest] + [0]) + int((20 + (indent if col == "#0" else 0)) * s)
+        w = min(max(need, base[col]), int(cap * s))
+        if grow_only and w <= int(tv.column(col, "width")):
+            continue
+        tv.column(col, width=w, minwidth=w)
