@@ -1,6 +1,9 @@
 """Share Space Saver - GUI (PDFs, pictures, and Word/Excel duplicates).
 
-Three steps:  1 Scan  ->  2 Review  ->  3 Run (then Results)
+The home page offers three jobs:
+  Clean up in place            1 Scan  ->  2 Review  ->  3 Run (then Results)
+  Copy to a new location       a project that copies, slims and keeps a copy in step (project.py)
+  OneDrive / SharePoint check  names, file types and path lengths (spcheck.py, read only)
 Scans and runs happen in a background process (see worker.py) so the window and
 the animation never freeze. Duplicates are always handled before shrinking.
 """
@@ -28,6 +31,7 @@ from engine import human
 import office
 import parallel
 import pictures
+import spcheck
 import updater
 
 APP = "Share Space Saver"
@@ -39,7 +43,9 @@ DEFAULTS = dict(folder="", recurse=True, min_mb="0", do_pdf=True, do_pics=True, 
                 do_dupes=True, do_shrink=True, visual=True,
                 keep_rule="oldest", keep_folder="", dup_action="quarantine", quarantine="",
                 mode="lossless", target_dpi="300", over_dpi="450", quality="85", gray=True,
-                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="", workers="Automatic", last_project="")
+                min_pct="5", skip_pdfa=False, backup="", dry_run=True, theme="light", show_adv=False, skip_version="", workers="Automatic", last_project="",
+                sp_folder="", sp_target="", sp_root_name=False, sp_check_sync=True,
+                sp_sync_root=spcheck.DEFAULT_SYNC_ROOT, sp_hash=True, sp_blocked="")
 
 FILTERS = {"All matches": None, "Sure matches (Exact, Same content)": ("exact", "content"),
            "Looks the same": ("visual",), "Possible": ("possible",)}
@@ -240,7 +246,7 @@ class App(tk.Tk):
 
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.show("scan")
+        self.show("home")
         self.after(120, self._poll)
         updater.cleanup_old()
         self.after(1500, self._check_updates)
@@ -324,10 +330,17 @@ class App(tk.Tk):
         head = ui.FlowFrame(self.shell, padding=(20, 12, 20, 6), gap=0)
         head.pack(fill="x")
         title = ttk.Frame(head)
-        ttk.Label(title, text=APP, font=("Segoe UI Semibold", 17)).pack(side="left")
+        self.home_btn = ttk.Button(title, text="⌂  Home", command=self._go_home)
+        self.home_btn.pack(side="left", padx=(0, 14))
+        tl = ttk.Label(title, text=APP, font=("Segoe UI Semibold", 17), cursor="hand2")
+        tl.pack(side="left")
+        tl.bind("<Button-1>", lambda e: self._go_home())
+        self.page_label = ttk.Label(title, text="", foreground=MUTED, font=("Segoe UI", 13))
+        self.page_label.pack(side="left", padx=(12, 0))
         head.add(title)
+        self.head, self.head_title = head, title
         self.steps = {}
-        sf = ttk.Frame(head)
+        sf = self.stepper = ttk.Frame(head)
         for i, (key, label) in enumerate((("scan", "1  Scan"), ("review", "2  Review"), ("run", "3  Run"))):
             if i:
                 ttk.Label(sf, text="›", foreground=MUTED, font=("Segoe UI", 12)).pack(side="left", padx=10)
@@ -340,8 +353,6 @@ class App(tk.Tk):
         self.ver_btn = ttk.Label(tools, text=f"v{VERSION}", foreground=MUTED, cursor="hand2")
         self.ver_btn.pack(side="left", padx=(0, 12))
         self.ver_btn.bind("<Button-1>", lambda e: self._check_updates(manual=True))
-        ttk.Button(tools, text="Copy to a new location…", command=self._open_project_page).pack(side="left", padx=(0, 8))
-        ttk.Button(tools, text="Undo a duplicate clean-up…", command=self._restore).pack(side="left", padx=(0, 8))
         ttk.Button(tools, text="◐", width=3, command=self._toggle_theme).pack(side="left")
         head.add(tools, right=True)
         ttk.Separator(self.shell).pack(fill="x")
@@ -351,12 +362,15 @@ class App(tk.Tk):
         self.body.rowconfigure(0, weight=1)
         self.body.columnconfigure(0, weight=1)
         self.pages = {
+            "home": self._build_home(self.body),
             "scan": self._build_scan(self.body),
             "review": self._build_review(self.body),
             "run": self._build_run(self.body),
             "results": self._build_results(self.body),
             "busy": self._build_busy(self.body),
             "project": self._build_project(self.body),
+            "spcheck": self._build_sp(self.body),
+            "spresults": self._build_sp_results(self.body),
         }
         # pages are shown with place() and hidden with place_forget(): a hidden page is unmapped, so it
         # costs nothing on resize (grid_remove/grid occasionally left the new page unmapped)
@@ -396,11 +410,32 @@ class App(tk.Tk):
         self.pages[name].place(in_=self.body, x=0, y=0, relwidth=1.0, relheight=1.0)
         self._update_stepper()
 
+    FLOW_TITLE = {"clean": "›  Clean up in place", "project": "›  Copy to a new location",
+                  "sp": "›  OneDrive / SharePoint check", "home": ""}
+
+    def _flow(self) -> str:
+        """Which of the three jobs the visible page belongs to (or 'home')."""
+        cur = getattr(self, "current", "home")
+        if cur == "busy":
+            return {"project": "project", "spcheck": "sp"}.get(self.activity, "clean")
+        return {"home": "home", "project": "project", "spcheck": "sp", "spresults": "sp"}.get(cur, "clean")
+
+    def _go_home(self):
+        if self.activity:
+            return
+        self._refresh_home()
+        self.show("home")
+
     def _update_stepper(self):
+        flow = self._flow()
+        self.page_label.config(text=self.FLOW_TITLE[flow])
+        self.home_btn.config(state="disabled" if (self.activity or flow == "home") else "normal")
+        if flow == "clean" and not self.head.has(self.stepper):
+            self.head.add(self.stepper, space=40, after=self.head_title)
+        elif flow != "clean" and self.head.has(self.stepper):
+            self.head.remove(self.stepper)
         cur = getattr(self, "current", "scan")
         cur = {"results": "run", "busy": {"scan": "scan", "run": "run"}.get(self.activity, "run")}.get(cur, cur)
-        if cur == "project" or self.activity == "project":
-            cur = ""
         for k, lb in self.steps.items():
             enabled = k == "scan" or self.scanned
             lb.configure(style="StepOn.TLabel" if k == cur else "Step.TLabel",
@@ -429,11 +464,350 @@ class App(tk.Tk):
         scroller.inner.bind("<Configure>", fit, add="+")
         return inner
 
+    # ------------------------------------------------------------------ home: choose a job
+    def _build_home(self, parent):
+        page = ui.ScrollFrame(parent)
+        inner = self._centered(page, 1120, top=34)
+        ttk.Label(inner, text="What would you like to do?", font=("Segoe UI Semibold", 20)).pack(anchor="w")
+        ui.WrapLabel(inner, text="Pick a job. Each one shows you what it will do before anything is changed.",
+                     foreground=MUTED).pack(fill="x", pady=(2, 18))
+        cards = ttk.Frame(inner)
+        cards.pack(fill="x")
+        self.home_grid, self.home_cards, self._home_stacked = cards, [], None
+        specs = (
+            ("♻", "Clean up in place", "Find duplicates and shrink PDFs and pictures where they are.",
+             ("You review every match before anything changes",
+              "Duplicates go to a quarantine folder - undo any time",
+              "Preview first: see the savings without touching a file"),
+             "Changes files on the share, after you confirm", "#9A6700", "Start a scan", lambda: self.show("scan")),
+            ("⇄", "Copy to a new location", "Make a slimmed-down copy on a new server or drive, and keep it in step.",
+             ("Leaves duplicates out and shrinks files on the way",
+              "Keeps permissions, owners and dates",
+              "Sync again as often as you like until you switch over"),
+             "Only reads the source - the old copy is kept as it is", "#1A7F37", "Set up a copy",
+             self._open_project_page),
+            ("☁", "OneDrive / SharePoint check", "Find what will fail or cause trouble when moving files to "
+                                                 "SharePoint, Teams or OneDrive.",
+             ("Characters and names that aren't allowed",
+              "Paths over 400 characters, or too long once synced",
+              "Blocked file types and files over 250 GB"),
+             "Read only - changes nothing", "#1A7F37", "Check a folder", self._open_sp_page),
+        )
+        for glyph, title, desc, bullets, safety, colour, btn, cmd in specs:
+            c = Card(cards, padding=(20, 16))
+            top = ttk.Frame(c)
+            top.pack(fill="x")
+            ttk.Label(top, text=glyph, font=("Segoe UI Symbol", 22), foreground=ACCENT).pack(side="left", padx=(0, 10))
+            ttk.Label(top, text=title, font=("Segoe UI Semibold", 14)).pack(side="left")
+            ttk.Button(c, text=btn, style="Accent.TButton", command=cmd).pack(side="bottom", anchor="w", pady=(14, 0))
+            ui.WrapLabel(c, text=desc).pack(fill="x", pady=(8, 8))
+            for b in bullets:
+                ui.WrapLabel(c, text=f"•  {b}", foreground=MUTED).pack(fill="x", pady=1)
+            ui.WrapLabel(c, text=f"●  {safety}", foreground=colour).pack(fill="x", pady=(8, 0))
+            for w in [c, top] + list(top.winfo_children()):
+                w.bind("<Double-Button-1>", lambda e, f=cmd: f())
+            self.home_cards.append(c)
+        cards.bind("<Configure>", self._home_reflow, add="+")
+        self._home_reflow()
+
+        ttk.Label(inner, text="Other tools", font=("Segoe UI Semibold", 13)).pack(anchor="w", pady=(26, 6))
+        tools = ui.FlowFrame(inner, gap=8)
+        tools.pack(fill="x")
+        self.home_continue = ttk.Button(tools, text="", command=self._open_project_page)
+        self.home_tools = tools
+        tools.add(ttk.Button(tools, text="Undo a duplicate clean-up…", command=self._restore))
+        tools.add(ttk.Button(tools, text="Open the reports folder", command=lambda: open_path(engine.reports_dir())))
+        tools.add(ttk.Button(tools, text="Check for updates", command=lambda: self._check_updates(manual=True)))
+        ui.WrapLabel(inner, text="Every job keeps a CSV report in the reports folder. The ⌂ Home button at the top "
+                                 "comes back here at any time (except while a job is running).",
+                     foreground=MUTED).pack(fill="x", pady=(14, 0))
+        self._refresh_home()
+        return page
+
+    def _home_reflow(self, e=None):
+        """Three cards side by side when there is room, stacked when the window is narrow."""
+        w = e.width if e else self.px(1100)
+        stacked = w < self.px(860)
+        if stacked == self._home_stacked:
+            return
+        self._home_stacked = stacked
+        gap = self.px(12)
+        for i, c in enumerate(self.home_cards):
+            if stacked:
+                self.home_grid.columnconfigure(i, weight=0, uniform="")
+                c.grid(row=i, column=0, sticky="nsew", padx=0, pady=(0, gap))
+            else:
+                c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else gap, 0), pady=0)
+        self.home_grid.columnconfigure(0, weight=1, uniform="" if stacked else "h")
+        if not stacked:
+            for i in range(len(self.home_cards)):
+                self.home_grid.columnconfigure(i, weight=1, uniform="h")
+
+    def _refresh_home(self):
+        """'Continue the copy to …' when a project was used before."""
+        import project
+        last = self.v["last_project"].get()
+        show = bool(last) and project.exists(last)
+        if show:
+            self.home_continue.config(text="Continue the copy to " + (last if len(last) <= 70 else "…" + last[-69:]))
+            if not self.home_tools.has(self.home_continue):
+                self.home_tools.add(self.home_continue, after=None)
+                self.home_tools.items.insert(0, self.home_tools.items.pop())
+                self.home_tools._schedule()
+        elif self.home_tools.has(self.home_continue):
+            self.home_tools.remove(self.home_continue)
+
+    # ------------------------------------------------------------------ OneDrive / SharePoint check
+    def _build_sp(self, parent):
+        page = ui.ScrollFrame(parent)
+        inner = self._centered(page, 880, top=30)
+        V = self.v
+        ttk.Label(inner, text="OneDrive / SharePoint check", font=("Segoe UI Semibold", 20)).pack(anchor="w")
+        ui.WrapLabel(inner, text="Lists every file and folder that will fail to upload or sync, or may cause trouble "
+                                 "afterwards: characters and names that aren't allowed, paths that are too long, "
+                                 "blocked file types and files that are too big. Read only - nothing is renamed or "
+                                 "moved.", foreground=MUTED).pack(fill="x", pady=(2, 14))
+        ttk.Label(inner, text="Folder to check", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(0, 2))
+        r = ttk.Frame(inner)
+        r.pack(fill="x")
+        ttk.Entry(r, textvariable=V["sp_folder"], font=("Segoe UI", 11), style="Fast.TEntry").pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(r, text="Browse…", command=lambda: self._pick_dir("sp_folder", "Folder to check")).pack(
+            side="left", padx=(8, 0))
+
+        c = Card(inner, "Where the files will go")
+        c.pack(fill="x", pady=(16, 10))
+        ttk.Label(c, text="SharePoint, Teams or OneDrive folder (optional - paste the address from the browser)").pack(
+            anchor="w", pady=(4, 2))
+        ttk.Entry(c, textvariable=V["sp_target"], style="Fast.TEntry").pack(fill="x")
+        ui.WrapLabel(c, text="Used only to count path lengths - nothing is opened or uploaded. Paste a library or "
+                             "folder link, e.g. https://contoso.sharepoint.com/sites/Finance/Shared Documents. Left "
+                             f"empty, '{spcheck.DEFAULT_PREFIX}' is assumed.", foreground=MUTED).pack(fill="x", pady=(2, 6))
+        ttk.Checkbutton(c, text="The checked folder itself becomes a folder there (not just its contents)",
+                        variable=V["sp_root_name"]).pack(anchor="w")
+        self.sp_where = ui.WrapLabel(c, text="", foreground=ACCENT)
+        self.sp_where.pack(fill="x", pady=(6, 0))
+
+        c2 = Card(inner, "Synced PCs")
+        c2.pack(fill="x", pady=(0, 10))
+        ttk.Checkbutton(c2, text=f"Warn about paths too long once synced to a PC (over {spcheck.SYNC_LIMIT} "
+                                 f"characters, or {spcheck.OFFICE_LIMIT} for Office files)",
+                        variable=V["sp_check_sync"]).pack(anchor="w", pady=(4, 0))
+        ttk.Label(c2, text="Synced folder on a PC").pack(anchor="w", pady=(8, 2))
+        ttk.Entry(c2, textvariable=V["sp_sync_root"], style="Fast.TEntry").pack(fill="x")
+        ui.WrapLabel(c2, text="Where OneDrive puts the library on a PC: usually C:\\Users\\<user name>\\<company "
+                              "name>\\<site name> - Documents. Use the longest likely user name.",
+                     foreground=MUTED).pack(fill="x", pady=(2, 0))
+
+        c3 = Card(inner, "Other checks")
+        c3.pack(fill="x", pady=(0, 10))
+        ttk.Checkbutton(c3, text="Warn about # and % in names (turn off if your tenant allows them)",
+                        variable=V["sp_hash"]).pack(anchor="w", pady=(4, 0))
+        b = ui.FlowFrame(c3, gap=6)
+        b.pack(fill="x", pady=(8, 0))
+        b.add(ttk.Label(b, text="File types your organisation blocks (optional):"))
+        b.add(ttk.Entry(b, textvariable=V["sp_blocked"], width=34))
+        b.add(ttk.Label(b, text="e.g. .exe, .bat", foreground=MUTED))
+        ui.WrapLabel(c3, text="Always checked: characters and names that aren't allowed, leading and trailing spaces, "
+                              "paths over 400 characters, files over 250 GB, folder links, Outlook .pst files, OneNote "
+                              "notebooks, and files that don't sync (.tmp, desktop.ini, ~$ Office lock files).",
+                     foreground=MUTED).pack(fill="x", pady=(8, 0))
+
+        foot = ttk.Frame(inner)
+        foot.pack(fill="x", pady=(10, 0))
+        ttk.Button(foot, text="← Home", command=self._go_home).pack(side="left")
+        ttk.Button(foot, text="Check", style="Big.Accent.TButton", command=self._sp_run).pack(side="right")
+        self.sp_back_results = ttk.Button(foot, text="Show the last results", command=lambda: self.show("spresults"))
+        for k in ("sp_target", "sp_root_name", "sp_folder"):
+            V[k].trace_add("write", lambda *a: self._sp_where())
+        self._sp_where()
+        self.sp_res = None
+        return page
+
+    def _sp_where(self):
+        prefix, guessed = spcheck.library_prefix(self.v["sp_target"].get())
+        folder = self.v["sp_folder"].get().strip().strip('"').rstrip("\\/")
+        path = prefix + "/" + (os.path.basename(folder) + "/" if self.v["sp_root_name"].get() and folder else "")
+        self.sp_where.config(text=f"Files will be at: {path}…   ({len(path)} of the {spcheck.PATH_LIMIT} characters are "
+                                  f"used before the first file or folder{' - a guess' if guessed else ''})")
+
+    def _open_sp_page(self):
+        if self.activity:
+            return
+        if not self.v["sp_folder"].get() and self.v["folder"].get():
+            self.v["sp_folder"].set(self.v["folder"].get())
+        self.show("spcheck")
+
+    def _sp_options(self) -> dict:
+        return dict(target=self.v["sp_target"].get().strip(), include_root_name=self.v["sp_root_name"].get(),
+                    sync_root=self.v["sp_sync_root"].get().strip() or spcheck.DEFAULT_SYNC_ROOT,
+                    check_sync=self.v["sp_check_sync"].get(), hash_percent=self.v["sp_hash"].get(),
+                    blocked_ext=[x for x in self.v["sp_blocked"].get().replace(";", ",").replace(" ", ",").split(",")
+                                 if x.strip()])
+
+    def _sp_run(self):
+        root = self.v["sp_folder"].get().strip().strip('"')
+        if not root or not os.path.isdir(root):
+            messagebox.showerror(APP, "Choose a folder that exists.")
+            return
+        self._save_settings()
+        self.sp_root = os.path.normpath(root)
+        self._busy("spcheck", "Checking for OneDrive / SharePoint")
+        self._start_worker(worker.sharepoint_check, (self.sp_root, self._sp_options(), self.q, self.cancel))
+
+    def _build_sp_results(self, parent):
+        page = ttk.Frame(parent, padding=(20, 14, 20, 14))
+        self.sp_title = ttk.Label(page, text="", font=("Segoe UI Semibold", 16))
+        self.sp_title.pack(anchor="w")
+        self.sp_sub = ui.WrapLabel(page, text="", foreground=MUTED)
+        self.sp_sub.pack(fill="x", pady=(2, 10))
+        tiles = ttk.Frame(page)
+        tiles.pack(fill="x")
+        self.sp_t_all = Stat(tiles, "Checked")
+        self.sp_t_fail = Stat(tiles, "Will fail")
+        self.sp_t_warn = Stat(tiles, "May cause problems")
+        for i, t in enumerate((self.sp_t_all, self.sp_t_fail, self.sp_t_warn)):
+            t.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            tiles.columnconfigure(i, weight=1, uniform="tiles")
+        foot = ui.FlowFrame(page, gap=8)
+        foot.pack(side="bottom", fill="x", pady=(10, 0))
+        tb = ui.FlowFrame(page, gap=8)
+        tb.pack(fill="x", pady=(12, 8))
+        sh = ttk.Frame(tb)
+        ttk.Label(sh, text="Show:").pack(side="left")
+        self.sp_filter = ttk.Combobox(sh, state="readonly", width=44)
+        self.sp_filter.pack(side="left", padx=(6, 0))
+        self.sp_filter.bind("<<ComboboxSelected>>", lambda e: self._sp_fill())
+        tb.add(sh)
+        fl = ttk.Frame(tb)
+        ttk.Label(fl, text="Path contains:").pack(side="left")
+        self.sp_search = tk.StringVar()
+        en = ttk.Entry(fl, textvariable=self.sp_search, width=24)
+        en.pack(side="left", padx=(6, 0))
+        en.bind("<Return>", lambda e: self._sp_fill())
+        ttk.Button(fl, text="Filter", command=self._sp_fill).pack(side="left", padx=(6, 0))
+        tb.add(fl, space=10)
+        self.sp_count = tb.add(ttk.Label(tb, text="", foreground=MUTED), right=True)
+        cols = (("sev", "Severity", 130, "w"), ("prob", "Problem", 170, "w"), ("item", "File or folder", 380, "w"),
+                ("detail", "Detail", 330, "w"), ("fix", "Suggested fix", 220, "w"))
+        f, self.sp_tree = ui.table(page, dict(columns=[c[0] for c in cols], show="headings", selectmode="browse"))
+        f.pack(fill="both", expand=True)
+        for cid, head, w, anc in cols:
+            self.sp_tree.heading(cid, text=head)
+            self.sp_tree.column(cid, width=self.px(w), minwidth=self.px(min(w, 90)), anchor=anc,
+                                stretch=cid in ("item", "detail"))
+        self.sp_tree.tag_configure("fail", foreground="#C42B1C")
+        self.sp_tree.tag_configure("warn", foreground="#9A6700")
+        self.sp_tree.tag_configure("note", foreground="#6B6B6B")
+        self.sp_tree.bind("<<TreeviewSelect>>", lambda e: self._sp_detail())
+        self.sp_tree.bind("<Double-1>", lambda e: self._sp_sel() and reveal(self._sp_sel().path))
+        self.sp_info = ui.WrapLabel(page, text="", foreground=MUTED)
+        self.sp_info.pack(fill="x", pady=(6, 0))
+        foot.add(ttk.Button(foot, text="← Change settings", command=lambda: self.show("spcheck")))
+        foot.add(ttk.Button(foot, text="Check again", command=self._sp_run))
+        foot.add(ttk.Button(foot, text="Open report", command=lambda: self.sp_res and self.sp_res.report
+                            and open_path(self.sp_res.report)))
+        foot.add(ttk.Button(foot, text="Save report as…", command=self._sp_export))
+        foot.add(ttk.Button(foot, text="Show in folder", command=lambda: self._sp_sel() and reveal(self._sp_sel().path)),
+                 right=True)
+        foot.add(ttk.Button(foot, text="Copy path", command=self._sp_copy), right=True)
+        self._sp_rows: dict = {}
+        return page
+
+    SP_SHOW_MAX = 20000
+
+    def _sp_finished(self, res):
+        self._idle()
+        if res is None:
+            self.show("spcheck")
+            messagebox.showerror(APP, "The check could not run:\n\n" + "\n".join(self.errors[:5]))
+            return
+        self.sp_res = res
+        fail, warn, note = (res.count(s) for s in spcheck.SEVERITIES)
+        self.sp_title.config(text=("Ready to move - nothing will fail" if not fail else
+                                   f"{fail:,} item(s) will fail to upload or sync")
+                             + ("  (stopped early)" if res.stopped else ""))
+        self.sp_sub.config(text=f"{res.root}  →  {res.prefix}/…   ·   longest path {res.longest} characters (limit "
+                                f"{spcheck.PATH_LIMIT})   ·   {res.seconds:.0f} s"
+                                + (f"   ·   report: {res.report}" if res.report else ""))
+        self.sp_t_all.set(f"{res.files + res.folders:,}", f"{res.files:,} files, {res.folders:,} folders, "
+                                                           f"{human(res.bytes)}")
+        probs = res.problems()
+        fails = {i.problem for i in res.issues if i.severity == spcheck.FAIL}
+        warns = {i.problem for i in res.issues if i.severity == spcheck.WARN}
+        self.sp_t_fail.set(f"{fail:,}", ", ".join(f"{p} ({probs[p]:,})" for p in probs if p in fails)[:160] or "None")
+        self.sp_t_warn.set(f"{warn:,}", (", ".join(f"{p} ({probs[p]:,})" for p in probs if p in warns)[:140] or "None")
+                           + (f"  ·  {note:,} notes" if note else ""))
+        opts = ["Everything", f"{spcheck.FAIL} ({fail:,})", f"{spcheck.WARN} ({warn:,})", f"{spcheck.NOTE} ({note:,})"]
+        opts += [f"{p} ({n:,})" for p, n in probs.items()]
+        self.sp_filter.config(values=opts)
+        self.sp_filter.set(opts[1] if fail else opts[0])
+        self.sp_search.set("")
+        self._sp_fill()
+        self.show("spresults")
+        if self.errors:
+            messagebox.showwarning(APP, "\n".join(self.errors[:5]))
+
+    def _sp_fill(self):
+        res = self.sp_res
+        if res is None:
+            return
+        t = self.sp_tree
+        t.delete(*t.get_children())
+        self._sp_rows = {}
+        choice = self.sp_filter.get().rsplit(" (", 1)[0]
+        needle = self.sp_search.get().strip().lower()
+        shown = total = 0
+        tag = {spcheck.FAIL: "fail", spcheck.WARN: "warn", spcheck.NOTE: "note"}
+        for i in res.issues:
+            if choice != "Everything" and i.severity != choice and i.problem != choice:
+                continue
+            if needle and needle not in i.rel.lower():
+                continue
+            total += 1
+            if shown >= self.SP_SHOW_MAX:
+                continue
+            iid = t.insert("", "end", values=(i.severity, i.problem, i.rel + ("\\" if i.is_dir else ""), i.detail, i.fix),
+                           tags=(tag[i.severity],))
+            self._sp_rows[iid] = i
+            shown += 1
+        self.sp_count.config(text=(f"{total:,} shown" if shown == total else
+                                   f"first {shown:,} of {total:,} shown - the report has them all"))
+        self.sp_info.config(text="Select a row to see the full path. Double-click to show it in its folder."
+                            if total else "Nothing to show for this filter.")
+
+    def _sp_sel(self):
+        s = self.sp_tree.selection()
+        return self._sp_rows.get(s[0]) if s else None
+
+    def _sp_detail(self):
+        i = self._sp_sel()
+        if i:
+            self.sp_info.config(text=f"{i.path}\n{i.detail}" + (f"   ·   {i.fix}" if i.fix else "")
+                                + (f"   ·   {i.length} characters on SharePoint" if i.length else ""))
+
+    def _sp_copy(self):
+        i = self._sp_sel()
+        if i:
+            self.clipboard_clear()
+            self.clipboard_append(i.path)
+
+    def _sp_export(self):
+        if not self.sp_res:
+            return
+        p = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                                         initialfile=f"sharepoint_check_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+        if p:
+            try:
+                spcheck.write_report(p, self.sp_res)
+            except OSError as e:
+                messagebox.showerror(APP, f"Couldn't save:\n{e}")
+
     # ------------------------------------------------------------------ projects: copy to a new location
     def _build_project(self, parent):
         import project
         self._project_mod = project
-        P = self.pv = {
+        P = self.pjv = {
             "source": tk.StringVar(), "dest": tk.StringVar(), "mode": tk.StringVar(value=project.MODES["lossless"]),
             "cap": tk.BooleanVar(value=False), "max_px": tk.StringVar(value="3840"), "min_mb": tk.StringVar(value="1"),
             "dedupe": tk.BooleanVar(value=True), "keep": tk.StringVar(value=dupes.KEEP_RULES["oldest"]),
@@ -526,12 +900,12 @@ class App(tk.Tk):
                                        command=lambda: open_path(self._proj_last_report))
         self.proj_rep_btn.pack(side="left")
         self.proj_dst_btn = ttk.Button(sb, text="Open destination", state="disabled",
-                                       command=lambda: open_path(self.pv["dest"].get()))
+                                       command=lambda: open_path(self.pjv["dest"].get()))
         self.proj_dst_btn.pack(side="left", padx=(8, 0))
 
         foot = ttk.Frame(inner)
         foot.pack(fill="x", pady=(6, 0))
-        ttk.Button(foot, text="← Back", command=lambda: self.show("review" if self.scanned else "scan")).pack(side="left")
+        ttk.Button(foot, text="← Home", command=self._go_home).pack(side="left")
         self.proj_go = ttk.Button(foot, text="Start copying", style="Big.Accent.TButton",
                                   command=lambda: self._project_run(False))
         self.proj_go.pack(side="right")
@@ -555,7 +929,7 @@ class App(tk.Tk):
         for key, val in (("source", ""), ("dest", ""), ("mode", self._project_mod.MODES["lossless"]), ("cap", False),
                          ("max_px", "3840"), ("min_mb", "1"), ("dedupe", True), ("keep", dupes.KEEP_RULES["oldest"]),
                          ("acl", True), ("mirror", True), ("workers", "Automatic")):
-            self.pv[key].set(val)
+            self.pjv[key].set(val)
         self._project_status(None)
 
     def _project_open(self):
@@ -572,7 +946,7 @@ class App(tk.Tk):
     def _project_fill(self, pj):
         mods = self._project_mod.MODES
         self._proj_loaded = pj
-        P = self.pv
+        P = self.pjv
         P["source"].set(pj.source); P["dest"].set(pj.dest)
         P["mode"].set(mods.get(pj.mode, "Off - copy them unchanged"))
         P["cap"].set(bool(pj.max_px)); P["max_px"].set(str(pj.max_px or 3840)); P["min_mb"].set(f"{pj.min_mb:g}")
@@ -585,7 +959,7 @@ class App(tk.Tk):
     def _project_status(self, last, summary=None):
         """The status card: the last sync (or the summary of the one that just finished)."""
         has = self._proj_loaded is not None
-        self.proj_label.config(text=f"Project: {self.pv['dest'].get()}" if has else "New project (saved when you start)")
+        self.proj_label.config(text=f"Project: {self.pjv['dest'].get()}" if has else "New project (saved when you start)")
         for w in (self.proj_src_w + self.proj_dst_w):
             w.configure(state="disabled" if has else "normal")
         self.proj_go.config(text="Sync changes" if has and self._proj_loaded.runs else "Start copying")
@@ -614,7 +988,7 @@ class App(tk.Tk):
 
     def _project_from_form(self):
         project = self._project_mod
-        P = self.pv
+        P = self.pjv
         src, dst = P["source"].get().strip().strip('"'), P["dest"].get().strip().strip('"')
         if not src or not dst:
             messagebox.showerror(APP, "Choose a source and a destination folder.")
@@ -676,7 +1050,7 @@ class App(tk.Tk):
         self._idle()
         project = self._project_mod
         try:
-            self._proj_loaded = project.Project.load(self.pv["dest"].get())
+            self._proj_loaded = project.Project.load(self.pjv["dest"].get())
         except (OSError, ValueError):
             pass
         self.show("project")
@@ -765,6 +1139,7 @@ class App(tk.Tk):
 
         bar = ttk.Frame(inner)
         bar.pack(fill="x", pady=(26, 0))
+        ttk.Button(bar, text="← Home", command=self._go_home).pack(side="left")
         ttk.Button(bar, text="Scan", style="Big.Accent.TButton", command=self._scan).pack(side="right")
         return page
 
@@ -1157,8 +1532,8 @@ class App(tk.Tk):
             self.busy_sub.config(text="Changing files - Stop finishes the current file safely first",
                                  foreground="#C42B1C" if self.v["theme"].get() == "light" else "#FF99A4")
         else:
-            self.busy_sub.config(text="Nothing is changed while scanning" if what == "scan" else "",
-                                 foreground=MUTED)
+            self.busy_sub.config(text={"scan": "Nothing is changed while scanning",
+                                       "spcheck": "Read only - nothing is changed"}.get(what, ""), foreground=MUTED)
         self.busy_preview = preview
         self.busy_status.config(text="")
         self._last_prog = time.monotonic()
@@ -1169,7 +1544,7 @@ class App(tk.Tk):
         if what == "project" and not preview:
             self.busy_sub.config(text="Copying to the destination - the source is only read. Stop finishes the "
                                       "current files safely; sync again to carry on.", foreground=MUTED)
-        self.anim.start("rummage" if what in ("scan", "restore") else ("rehearse" if preview else "crush"))
+        self.anim.start("rummage" if what in ("scan", "restore", "spcheck") else ("rehearse" if preview else "crush"))
         self.show("busy")
 
     def _idle(self):
@@ -1862,6 +2237,12 @@ class App(tk.Tk):
                     self._restore_result = (restored, skipped, msgs)
                 elif kind == "error":
                     self.errors.append(msg[1])
+                elif kind == "spdone":
+                    self.worker = None
+                    if self._closing:
+                        self.destroy()
+                        return
+                    self._sp_finished(msg[1])
                 elif kind == "projectdone":
                     self.worker = None
                     if self._closing:
@@ -1879,7 +2260,7 @@ class App(tk.Tk):
                         self._run_finished()
                     else:
                         self._idle()
-                        self.show("scan" if not self.scanned else "review")
+                        self._go_home() if not self.scanned else self.show("review")
                         r = getattr(self, "_restore_result", (0, 0, []))
                         messagebox.showinfo(APP, f"Restored {r[0]} file(s)." + (
                             f"\n{r[1]} not restored:\n" + "\n".join(r[2][:8]) if r[1] else "") +
@@ -1903,12 +2284,13 @@ class App(tk.Tk):
             if self._dead_polls > 6:
                 code = self.worker.exitcode
                 self.worker = None
+                act = self.activity
                 self._idle()
                 if self._closing:
                     self.destroy()
                     return
                 messagebox.showerror(APP, f"The background worker stopped unexpectedly (exit code {code}).")
-                self.show("review" if self.scanned else "scan")
+                self.show({"project": "project", "spcheck": "spcheck"}.get(act, "review" if self.scanned else "scan"))
         self.after(120, self._poll)
 
     # ------------------------------------------------------------------ reports

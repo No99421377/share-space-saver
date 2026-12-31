@@ -162,3 +162,26 @@ def restore(manifest: str, q, cancel):
         q.put(("error", f"Restore failed: {type(e).__name__}: {e}"))
     finally:
         q.put(("restoredone",))
+
+
+def sharepoint_check(root: str, opts: dict, q, cancel):
+    """OneDrive / SharePoint readiness check (read only). Sends ('spdone', Result or None)."""
+    import time
+    import spcheck
+    res = None
+    try:
+        q.put(("progress", "Checking names and paths", 0, 0, ""))
+        res = spcheck.check(root, spcheck.Options(**opts), cancel,
+                            lambda label, i, n, p: q.put(("progress", label, i, n, p)))
+        try:
+            res.report = os.path.join(engine.reports_dir(),
+                                      f"share_space_saver_{time.strftime('%Y%m%d_%H%M%S')}_sharepoint_check.csv")
+            spcheck.write_report(res.report, res)
+        except OSError as e:
+            res.report = ""
+            q.put(("error", f"Couldn't save the report: {e}"))
+    except Exception as e:  # noqa: BLE001
+        q.put(("error", f"Check failed: {type(e).__name__}: {e}"))
+        res = None
+    finally:
+        q.put(("spdone", res))

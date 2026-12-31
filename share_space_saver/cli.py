@@ -7,6 +7,8 @@ Examples
   ShareSpaceSaverCLI run     \\\\fs01\\Scans --types all --dedupe content --quarantine E:\\Quarantine --mode lossless --apply
   ShareSpaceSaverCLI restore "E:\\Quarantine\\Share Space Saver 20261216_220000\\manifest.csv"
   ShareSpaceSaverCLI update  [--check]                                     (newer version on GitHub? install it)
+  ShareSpaceSaverCLI sharepoint \\\\fs01\\Finance --target "https://contoso.sharepoint.com/sites/Finance/Shared Documents"
+                                                                           (OneDrive/SharePoint check, changes nothing)
 
 --types: pdf (default), pictures (JPEG, TIFF, PNG, HEIC, BMP, GIF, WebP, camera RAW), office (Word and
 Excel: .docx .docm .doc .rtf .xlsx .xlsm .xls .xlsb .csv and templates), a list such as pdf,office, or all.
@@ -19,6 +21,7 @@ look-alikes always need a person in the GUI), then the remaining files are shrun
 
 Exit codes: 0 = finished, no errors; 1 = finished, some files had errors;
             2 = bad arguments; 3 = folder not found; 4 = stopped (Ctrl+C).
+            sharepoint: 0 = nothing will fail; 6 = some items will fail to upload or sync.
 """
 from __future__ import annotations
 
@@ -35,6 +38,7 @@ import dupes
 import engine
 import parallel
 import pictures
+import spcheck
 import updater
 import worker
 from engine import human
@@ -63,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 "changing their content, metadata or Date modified. Nothing is changed unless you "
                                 "pass --apply.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 2)[2])
-    sub = p.add_subparsers(dest="cmd", required=True, metavar="{scan,dupes,run,restore,project}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{scan,dupes,run,restore,project,sharepoint}")
 
     def common(sp):
         sp.add_argument("folder", help="folder or \\\\server\\share path to process")
@@ -120,6 +124,22 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--log", help="log file path (default: the project's reports folder)")
     pst = psub.add_parser("status", help="show the project's settings and past syncs")
     pst.add_argument("project", help="the project's destination folder (or its project.json)")
+
+    sp = sub.add_parser("sharepoint", help="check names, file types and path lengths for OneDrive/SharePoint; "
+                                           "changes nothing")
+    sp.add_argument("folder", help="folder or \\\\server\\share path to check")
+    sp.add_argument("--target", default="", help="SharePoint/OneDrive library or folder address the files will go "
+                                                 f"to, used for path lengths (default: {spcheck.DEFAULT_PREFIX})")
+    sp.add_argument("--include-folder-name", action="store_true",
+                    help="the checked folder itself becomes a folder in the target (not just its contents)")
+    sp.add_argument("--sync-root", default=spcheck.DEFAULT_SYNC_ROOT,
+                    help="where a PC syncs the library, for the synced path length check")
+    sp.add_argument("--no-sync-check", action="store_true",
+                    help=f"don't warn about paths over {spcheck.SYNC_LIMIT} characters once synced")
+    sp.add_argument("--allow-hash-percent", action="store_true", help="don't warn about # and %% (tenant allows them)")
+    sp.add_argument("--blocked", default="", metavar=".exe,.bat", help="extra file types your organisation blocks")
+    sp.add_argument("--report", help="CSV report path (default: reports folder next to the exe)")
+    sp.add_argument("--log", help="log file path (default: alongside the report)")
 
     rs = sub.add_parser("restore", help="put quarantined duplicates back, using a manifest.csv")
     rs.add_argument("manifest", help="path to a quarantine run's manifest.csv")
@@ -562,6 +582,37 @@ def cmd_project(args, stamp) -> int:
     return 1 if s["errors"] else 0
 
 
+def cmd_sharepoint(args, stamp) -> int:
+    folder = os.path.abspath(args.folder.strip('"'))
+    report = args.report or os.path.join(engine.reports_dir(), f"share_space_saver_{stamp}_sharepoint_check.csv")
+    os.makedirs(os.path.dirname(os.path.abspath(report)), exist_ok=True)
+    log = Log(args.log or os.path.splitext(report)[0] + ".log")
+    log(f"{PROG} {' '.join(sys.argv[1:])}")
+    if not os.path.isdir(folder):
+        log(f"ERROR: folder not found or not accessible: {folder}")
+        return 3
+    opts = spcheck.Options(target=args.target, include_root_name=args.include_folder_name, sync_root=args.sync_root,
+                           check_sync=not args.no_sync_check, hash_percent=not args.allow_hash_percent,
+                           blocked_ext=[x for x in args.blocked.replace(";", ",").split(",") if x.strip()])
+    log(f"Checking {folder} for OneDrive / SharePoint (read only)")
+    last = [0.0]
+
+    def prog(label, i, n, path):
+        if time.monotonic() - last[0] > 10:
+            last[0] = time.monotonic()
+            log(label)
+    try:
+        res = spcheck.check(folder, opts, progress=prog)
+    except KeyboardInterrupt:
+        log("Stopped by Ctrl+C.")
+        return 4
+    spcheck.write_report(report, res)
+    for line in spcheck.summary_lines(res):
+        log(line)
+    log(f"Report: {report}")
+    return 6 if res.count(spcheck.FAIL) else 0
+
+
 def cmd_update(args) -> int:
     """0 = up to date (or updated), 10 = --check found a newer version, 1 = couldn't update."""
     updater.cleanup_old()
@@ -603,6 +654,8 @@ def main(argv=None) -> int:
         return cmd_project(args, stamp)
     if args.cmd == "update":
         return cmd_update(args)
+    if args.cmd == "sharepoint":
+        return cmd_sharepoint(args, stamp)
     if args.cmd == "restore":
         log = Log(args.log or os.path.join(engine.reports_dir(), f"share_space_saver_{stamp}_restore.log"))
         log(f"{PROG} {' '.join(sys.argv[1:]) if argv is None else ' '.join(argv)}")

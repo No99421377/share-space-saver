@@ -1,4 +1,4 @@
-# Share Space Saver 3.3
+# Share Space Saver 3.4
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -6,7 +6,7 @@ There are two portable exes for Windows 10/11 and Server 2016+. Nothing needs in
 
 | File | Use |
 |---|---|
-| `ShareSpaceSaver.exe` | The GUI: scan, review, choose, preview, run |
+| `ShareSpaceSaver.exe` | The GUI: pick a job on the home page, then follow its steps |
 | `ShareSpaceSaverCLI.exe` | The command line: for scheduled tasks and scripts |
 
 > Run these from a local folder (for example `C:\Tools\ShareSpaceSaver`), not from OneDrive. Their reports, caches and state files would otherwise sync.
@@ -16,6 +16,8 @@ It works on **PDFs**, **pictures** and **Word & Excel files** (you choose which)
 2. **Shrink files** without changing their content, metadata or dates. Files keep their format, name and extension.
 
 When both are done in one run, **duplicates are handled first**, so no time is spent shrinking a file that is about to be removed.
+
+It can also **copy a share to a new location**, slimmed down and kept in step (see *Copy to a new location*), and **check a folder for OneDrive / SharePoint**: names, file types and path lengths that will fail or cause trouble once moved (see *OneDrive / SharePoint check*).
 
 ### Which pictures
 | Format | Duplicates | Shrinking |
@@ -47,7 +49,7 @@ Files are never converted to another format, because that would change extension
 ---
 
 ## Copy to a new location (projects)
-For moving a share to a new server while keeping the old one as an archive. **Copy to a new location…** (top right) sets up a *project*: a source folder, a destination folder and options. A sync then:
+For moving a share to a new server while keeping the old one as an archive. On the home page, **Copy to a new location** sets up a *project*: a source folder, a destination folder and options. A sync then:
 
 1. **copies every file and folder** from the source to the destination, with the dates (created, modified, accessed), attributes and, if ticked, **permissions and owner** (like `robocopy /COPYALL`),
 2. **leaves out duplicates**: exact and same-content copies aren't written to the destination. The report lists each one with the copy that was kept. Look-alike copies (re-scans, resized pictures) are always copied,
@@ -79,6 +81,26 @@ ShareSpaceSaverCLI project sync   <dest> [--preview] [--max-minutes N] [--allow-
 ShareSpaceSaverCLI project status <dest>
 ```
 `sync` exits with 0 when all went well, 1 if some files had errors (they're retried next time), 4 if it was stopped early (time limit or Ctrl+C), and 5 if deleted files were held back (source offline, or more than 10% needing `--allow-mass-remove`).
+
+## OneDrive / SharePoint check
+Read only: nothing is renamed or moved. It walks the folder (never following junctions or symbolic links) and lists every file and folder that **will fail** to upload or sync, **may cause problems**, or is worth a **note**, with a suggested fix for each. The rules follow Microsoft's *Restrictions and limitations in OneDrive and SharePoint*.
+
+| Severity | What is checked |
+|---|---|
+| Will fail | Characters not allowed: `" * : < > ? / \ \|` · leading or trailing spaces · reserved names: `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9` (also with an extension, like `CON.txt`), `.lock`, `_vti_` anywhere in a name, `forms` at the top of a library, folders starting with ゛ or ဧ · characters a Mac wrote in place of `: * ?` and so on (they look normal on the share but upload wrong) · paths over **400 characters** on SharePoint · files over **250 GB** · file types your organisation blocks (you list them) |
+| May cause problems | `#` or `%` in names (allowed only if your tenant has them turned on; the check can be switched off) · `;` in folder names (Office can't save into them) · names ending in a period · paths over **260 characters** once synced to a PC, or over **218** for Office files (Excel won't open them) · folder links (junctions, symbolic links) · Outlook `.pst` files · OneNote notebooks (move them with OneNote) · folders it couldn't read |
+| Note | Files that don't sync and are usually safe to leave behind: `.tmp`, `desktop.ini`, `.DS_Store`, `~$` Office lock files · more than 300,000 items in total (Microsoft's sync recommendation) |
+
+**Path lengths** are counted the way SharePoint counts them: the decoded path from `sites/…` to the end of the file name. Paste the library or folder address from the browser into *SharePoint, Teams or OneDrive folder* (any form works: the library page, a folder view, or a sharing link), and tick *The checked folder itself becomes a folder there* if the migration will create it. Left empty, `sites/SiteName/Shared Documents` is assumed. The page shows how many of the 400 characters are used before the first file. For the synced-PC check, enter the longest likely local path, such as `C:\Users\firstname.lastname\Company Name\SiteName - Documents`. When a folder is already too long, everything inside it is listed too, marked *the folder it is in is already too long*, so you know to fix the folder rather than each file.
+
+The results page has tiles for the totals, a **Show** filter (by severity or by problem), a **Path contains** filter, and *Show in folder* / *Copy path* for the selected row. Up to 20,000 rows are shown; the CSV report (saved automatically, columns `severity, problem, type, path, relative_path, detail, suggested_fix, sharepoint_path_length, size_bytes`) always has everything. A local disk is checked at roughly 10,000 items a second; a network share is slower.
+
+From the command line:
+```
+ShareSpaceSaverCLI sharepoint <folder> [--target URL] [--include-folder-name] [--sync-root PATH] [--no-sync-check]
+                              [--allow-hash-percent] [--blocked .exe,.bat] [--report file.csv] [--log file.log]
+```
+Exit codes: `0` nothing will fail · `6` some items will fail · `3` folder not found · `4` stopped.
 
 ## Duplicates
 
@@ -113,7 +135,7 @@ Before each file is removed it's checked again: it must still exist, with the sa
 Pick a quarantine folder **outside** the folder you're scanning, on the same share or drive (moves are then instant). If you leave the folder empty, the app offers one when you click Run: `Share Space Saver quarantine - <folder>` next to the scanned folder, or `Share Space Saver quarantine` inside it if you scanned the root of a share. Quarantine folders, backup folders and any folder named `Share Space Saver 20…`, `Share Space Saver quarantine…` (or the old `PDF Space Saver 20…`) are always skipped by scans.
 
 ### Undoing it
-GUI: **Undo a duplicate clean-up…** (top right) and choose the run's `manifest.csv`, or **Undo duplicate removal** on the results page.
+GUI: **Undo a duplicate clean-up…** under *Other tools* on the home page, and choose the run's `manifest.csv`, or **Undo duplicate removal** on the results page.
 CLI: `ShareSpaceSaverCLI restore "<quarantine>\Share Space Saver <date_time>\manifest.csv"`.
 Files go back to where they were, and any shortcuts are removed. A file is never restored over a file that now exists at the same path; that one is reported instead. Quarantine runs made by PDF Space Saver 2.0 can be undone the same way.
 
@@ -153,7 +175,14 @@ The file is copied to local temp and optimised there, then verified. PDFs must h
 ---
 
 ## GUI
-Three steps, shown across the top:
+The app opens on a **home page** with the three jobs side by side (stacked on a narrow window). Each card says what the job does and whether it changes anything:
+- **Clean up in place**: find duplicates and shrink files where they are (the three steps below).
+- **Copy to a new location**: a project that makes a slimmed-down copy and keeps it in step.
+- **OneDrive / SharePoint check**: read only.
+
+Below them, **Other tools**: *Continue the copy to …* (when a project was used before), *Undo a duplicate clean-up…*, *Open the reports folder* and *Check for updates*. The **⌂ Home** button at the top left comes back to the home page from anywhere except while a job is running, and the top bar shows which job you're in.
+
+Clean up in place has three steps, shown across the top:
 
 1. **Scan**: choose the folder, how many files to **work on at a time**, the **file types** (*PDFs*, *Pictures*, *Word & Excel*) and what to look for (*Duplicates*, *Files that can be shrunk*). Nothing is changed. While it works, the progress line shows how many files are done and roughly how long is left.
 2. **Review**: summary tiles (files found, split into PDFs and pictures), then two tabs.
@@ -200,6 +229,7 @@ ShareSpaceSaverCLI restore <manifest.csv>
 - **Ctrl+C** finishes the current file safely, then stops.
 - Each run writes a **CSV report** and a **log** (`.log` next to the CSV).
 - **Exit codes**: `0` OK · `1` finished with some errors · `2` bad arguments · `3` folder not found · `4` stopped by Ctrl+C.
+- **`sharepoint`** checks a folder for OneDrive / SharePoint and changes nothing. See *OneDrive / SharePoint check*.
 
 Examples:
 ```
