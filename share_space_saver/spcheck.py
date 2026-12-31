@@ -60,6 +60,8 @@ class Issue:
     fix: str = ""
     length: int = 0      # SharePoint path length
     size: int = 0
+    sync: int = 0        # path length on a synced PC
+    top: bool = False    # at the top level of the library (where 'forms' isn't allowed)
 
 
 @dataclass
@@ -127,17 +129,24 @@ def _library_depth(prefix: str) -> int:
     return max(len(segs) - base, 0)
 
 
-def safe_name(name: str, is_dir: bool, top: bool = False) -> str:
-    """A name SharePoint accepts (and that avoids the warnings), as close to the original as possible."""
+def safe_name(name: str, is_dir: bool, top: bool = False, repl: str | None = None) -> str:
+    """A name SharePoint accepts (and that avoids the warnings), as close to the original as possible.
+    repl: put this in place of every unwanted character (including # % and ;) instead of the default
+    choices ('_' for characters that aren't allowed, 'No.' for #, ' pct' for %, ',' for ;)."""
     n = "".join(_MAC_MAP.get(ord(c), c) for c in name)
-    n = n.replace("#", "No.").replace("%", " pct")
-    if is_dir:
-        n = n.replace(";", ",")
-    n = "".join("_" if c in BAD_CHARS or ord(c) < 32 else c for c in n)
+    if repl is None:
+        n = n.replace("#", "No.").replace("%", " pct")
+        if is_dir:
+            n = n.replace(";", ",")
+        n = "".join("_" if c in BAD_CHARS or ord(c) < 32 else c for c in n)
+    else:
+        n = "".join(repl if c in BAD_CHARS or ord(c) < 32 or c in "#%" or (is_dir and c == ";") else c for c in n)
+        if repl.strip():
+            n = re.sub(re.escape(repl) + "{2,}", repl, n)
+        n = re.sub(" {2,}", " ", n)
     n = re.sub(r"_vti_", "_vti-", n, flags=re.I)
     n = n.strip(" ")
-    if is_dir:
-        n = n.rstrip(".")
+    n = n.rstrip(". ") if n.rstrip(". ") else n
     stem = n.split(".", 1)[0].lower()
     if stem in RESERVED:
         n = "_" + n
@@ -299,7 +308,7 @@ def check(root: str, opts: Options | None = None, cancel=None, progress=None) ->
                                "Office temporary file": "Delete it if nobody has the document open"}.get(prob, "")
                     else:
                         fix = f"Rename to: {safe_name(e.name, is_dir, top)}"
-                    issues.append(Issue(sev, prob, full, rel, is_dir, det, fix, spl, size))
+                    issues.append(Issue(sev, prob, full, rel, is_dir, det, fix, spl, size, sync_len, top))
                 if is_dir and not link:
                     stack.append((full, rel, over, over_sync))
     if not res.stopped and res.files + res.folders > SYNC_ITEMS:

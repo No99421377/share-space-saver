@@ -21,7 +21,8 @@ look-alikes always need a person in the GUI), then the remaining files are shrun
 
 Exit codes: 0 = finished, no errors; 1 = finished, some files had errors;
             2 = bad arguments; 3 = folder not found; 4 = stopped (Ctrl+C).
-            sharepoint: 0 = nothing will fail; 6 = some items will fail to upload or sync.
+            sharepoint: 0 = nothing will fail; 6 = some items will fail to upload or sync
+                        (after --fix --apply: checked again; 1 = some fixes could not be done).
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ import engine
 import parallel
 import pictures
 import spcheck
+import spfix
 import updater
 import worker
 from engine import human
@@ -138,11 +140,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"don't warn about paths over {spcheck.SYNC_LIMIT} characters once synced")
     sp.add_argument("--allow-hash-percent", action="store_true", help="don't warn about # and %% (tenant allows them)")
     sp.add_argument("--blocked", default="", metavar=".exe,.bat", help="extra file types your organisation blocks")
+    sp.add_argument("--fix", choices=["names", "all"],
+                    help="names = rename items to the suggested names; all = also move .tmp / ~$ / desktop.ini "
+                         "files to quarantine and zip blocked file types. Long paths are never fixed "
+                         "automatically. A dry run unless --apply")
+    sp.add_argument("--apply", action="store_true", help="with --fix: actually make the changes (undo with restore)")
+    sp.add_argument("--quarantine", help="with --fix all: folder for files that are moved out")
     sp.add_argument("--report", help="CSV report path (default: reports folder next to the exe)")
     sp.add_argument("--log", help="log file path (default: alongside the report)")
 
-    rs = sub.add_parser("restore", help="put quarantined duplicates back, using a manifest.csv")
-    rs.add_argument("manifest", help="path to a quarantine run's manifest.csv")
+    rs = sub.add_parser("restore", help="put quarantined duplicates back (manifest.csv), or undo SharePoint fixes "
+                                        "(..._fixes.csv)")
+    rs.add_argument("manifest", help="a quarantine run's manifest.csv, or a SharePoint fixes record")
     rs.add_argument("--log", help="log file path")
 
     r = sub.add_parser("run", help="remove duplicates and/or shrink files (dry run unless --apply)")
@@ -342,6 +351,12 @@ def cmd_restore(args, log) -> int:
     if not os.path.isfile(args.manifest):
         log(f"ERROR: manifest not found: {args.manifest}")
         return 3
+    if spfix.is_manifest(args.manifest):
+        restored, skipped, msgs = spfix.undo(args.manifest)
+        for m in msgs:
+            log(f"  {m}")
+        log(f"Undid {restored} change(s); {skipped} not undone.")
+        return 1 if skipped else 0
     restored, skipped, msgs = dupes.restore(args.manifest)
     for m in msgs:
         log(f"  {m}")
@@ -610,7 +625,41 @@ def cmd_sharepoint(args, stamp) -> int:
     for line in spcheck.summary_lines(res):
         log(line)
     log(f"Report: {report}")
-    return 6 if res.count(spcheck.FAIL) else 0
+    if not args.fix:
+        return 6 if res.count(spcheck.FAIL) else 0
+    plan: dict = {}
+    for i in res.issues:
+        f = spfix.default_fix(i)
+        if f and (args.fix == "all" or f.action == spfix.RENAME):
+            if i.path not in plan or f.action != spfix.RENAME:
+                plan[i.path] = f
+    if args.fix == "all" and any(f.action != spfix.RENAME for f in plan.values()) and not args.quarantine:
+        log("ERROR: --fix all moves files out: give --quarantine DIR")
+        return 2
+    fixes = list(plan.values())
+    log(f"{'Applying' if args.apply else 'Dry run - would apply'} {len(fixes):,} fix(es)")
+    try:
+        results, manifest = spfix.apply(fixes, folder, args.quarantine or "", preview=not args.apply,
+                                        manifest=os.path.splitext(report)[0] + "_fixes.csv" if args.apply else "")
+    except KeyboardInterrupt:
+        log("Stopped by Ctrl+C.")
+        return 4
+    for r in results:
+        target = os.path.basename(r.new_path) if r.action == spfix.RENAME else (r.new_path or "")
+        log(f"  {r.status:8} {spfix.ACTION_LABEL[r.action]:18} {r.path}" + (f" -> {target}" if target else "")
+            + (f"  ({r.detail})" if r.detail else ""))
+    errs = sum(1 for r in results if r.status == "Error")
+    if not args.apply:
+        log("Nothing was changed. Add --apply to make these changes.")
+        return 6 if res.count(spcheck.FAIL) else 0
+    log(f"Done: {sum(1 for r in results if r.status == 'Done'):,}, errors: {errs:,}")
+    if manifest:
+        log(f"Record of changes (undo with: {PROG} restore \"{manifest}\")")
+    res2 = spcheck.check(folder, opts)
+    log(f"Checked again: {res2.count(spcheck.FAIL):,} will fail, {res2.count(spcheck.WARN):,} may cause problems")
+    if errs:
+        return 1
+    return 6 if res2.count(spcheck.FAIL) else 0
 
 
 def cmd_update(args) -> int:

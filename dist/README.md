@@ -1,4 +1,4 @@
-# Share Space Saver 3.4
+# Share Space Saver 3.5
 
 *Formerly PDF Space Saver. It now handles pictures as well as PDFs, and finds duplicate Word and Excel files.*
 
@@ -83,7 +83,9 @@ ShareSpaceSaverCLI project status <dest>
 `sync` exits with 0 when all went well, 1 if some files had errors (they're retried next time), 4 if it was stopped early (time limit or Ctrl+C), and 5 if deleted files were held back (source offline, or more than 10% needing `--allow-mass-remove`).
 
 ## OneDrive / SharePoint check
-Read only: nothing is renamed or moved. It walks the folder (never following junctions or symbolic links) and lists every file and folder that **will fail** to upload or sync, **may cause problems**, or is worth a **note**, with a suggested fix for each. The rules follow Microsoft's *Restrictions and limitations in OneDrive and SharePoint*.
+The check itself is read only. It walks the folder (never following junctions or symbolic links) and lists every file and folder that **will fail** to upload or sync, **may cause problems**, or is worth a **note**, with a suggested fix for each. The rules follow Microsoft's *Restrictions and limitations in OneDrive and SharePoint*.
+
+Nothing is changed unless you choose fixes and apply them (see *Fixing what it finds*).
 
 | Severity | What is checked |
 |---|---|
@@ -95,12 +97,37 @@ Read only: nothing is renamed or moved. It walks the folder (never following jun
 
 The results page has tiles for the totals, a **Show** filter (by severity or by problem), a **Path contains** filter, and *Show in folder* / *Copy path* for the selected row. Up to 20,000 rows are shown; the CSV report (saved automatically, columns `severity, problem, type, path, relative_path, detail, suggested_fix, sharepoint_path_length, size_bytes`) always has everything. A local disk is checked at roughly 10,000 items a second; a network share is slower.
 
+### Fixing what it finds
+Each row has a box at the start when there is a fix for it. Nothing is changed until you tick fixes and click **Apply ticked fixes…**. **Tick all suggested fixes** ticks every suggested fix at once; the *Show* filter has *Has a suggested fix* to list just those.
+
+Select a row and **How to fix it** (under the table) shows the choices for that item. Choosing one ticks it.
+
+| Problem | Choices |
+|---|---|
+| A name that isn't allowed or may cause problems (characters, spaces, reserved names, `#` `%` `;`, Mac characters, trailing period) | The suggested name · alternatives (characters replaced with `-`, removed, or a space; for reserved names `CON_.txt` or `CON file.txt`) · **your own name**, checked as you type (it says if the name still isn't allowed) · leave it |
+| `.tmp`, `desktop.ini`, `.DS_Store`, `~$` lock files | Move to the quarantine folder · leave it |
+| Blocked file type | Zip it: a `.zip` with the same name goes in its place, with the original's date, and the original goes to quarantine · move it to quarantine · leave it |
+| Path too long (SharePoint, synced PC or Office) | **Shorten one of its folders**: pick the folder (the longest is suggested) and type a shorter name. It shows the new length, and every long path inside that folder is fixed by the same rename · rename the file itself · leave it |
+| Folder links, `.pst`, OneNote, folders it can't read | No automatic fix; the advice is shown |
+
+Only one fix is kept per item: if a file is both a `~$` lock file and has a `#` in its name, moving it out wins.
+
+**Before applying**, a summary says how many files and folders will be renamed, moved or zipped, and warns that renaming changes paths: shortcuts, mapped favourites and links inside other documents (for example Excel formulas that point at another workbook) that use the old names stop working.
+
+**When applying**, fixes are made deepest first, so renaming a folder never gets in the way of a fix inside it. If the new name is already taken, ` (2)` is added. Files keep their dates, and **folders keep their Date modified** (it is put back after each change). Every change is written straight away to a record in the reports folder (`share_space_saver_<date>_sharepoint_fixes.csv`), so it can be undone even if the run is stopped. Afterwards the folder is checked again automatically.
+
+**Undo**: **Undo the last fixes** on the results page, or **Undo a clean-up or fix…** on the home page with any fixes record. Renamed items get their old names back, and moved or zipped files go back where they were (the zip is removed). Anything that has changed since, such as a new file with the old name, is left alone and listed.
+
 From the command line:
 ```
 ShareSpaceSaverCLI sharepoint <folder> [--target URL] [--include-folder-name] [--sync-root PATH] [--no-sync-check]
                               [--allow-hash-percent] [--blocked .exe,.bat] [--report file.csv] [--log file.log]
+                              [--fix names|all [--quarantine DIR] [--apply]]
+ShareSpaceSaverCLI restore    <..._fixes.csv>                                      (undo fixes)
 ```
-Exit codes: `0` nothing will fail · `6` some items will fail · `3` folder not found · `4` stopped.
+- `--fix names` renames items to the suggested names. `--fix all` also moves `.tmp`, `~$` and `desktop.ini` files to `--quarantine` and zips blocked types. Long paths are never fixed from the command line, because they need a person to choose a shorter name.
+- Without `--apply` it only lists what it would do. With `--apply` it writes the record of changes next to the report (`..._fixes.csv`), then checks the folder again.
+- Exit codes: `0` nothing will fail · `6` some items will fail · `1` some fixes could not be done · `2` bad arguments (for example `--fix all` without `--quarantine`) · `3` folder not found · `4` stopped.
 
 ## Duplicates
 
@@ -135,7 +162,7 @@ Before each file is removed it's checked again: it must still exist, with the sa
 Pick a quarantine folder **outside** the folder you're scanning, on the same share or drive (moves are then instant). If you leave the folder empty, the app offers one when you click Run: `Share Space Saver quarantine - <folder>` next to the scanned folder, or `Share Space Saver quarantine` inside it if you scanned the root of a share. Quarantine folders, backup folders and any folder named `Share Space Saver 20…`, `Share Space Saver quarantine…` (or the old `PDF Space Saver 20…`) are always skipped by scans.
 
 ### Undoing it
-GUI: **Undo a duplicate clean-up…** under *Other tools* on the home page, and choose the run's `manifest.csv`, or **Undo duplicate removal** on the results page.
+GUI: **Undo a clean-up or fix…** under *Other tools* on the home page, and choose the run's `manifest.csv`, or **Undo duplicate removal** on the results page.
 CLI: `ShareSpaceSaverCLI restore "<quarantine>\Share Space Saver <date_time>\manifest.csv"`.
 Files go back to where they were, and any shortcuts are removed. A file is never restored over a file that now exists at the same path; that one is reported instead. Quarantine runs made by PDF Space Saver 2.0 can be undone the same way.
 
@@ -178,9 +205,9 @@ The file is copied to local temp and optimised there, then verified. PDFs must h
 The app opens on a **home page** with the three jobs side by side (stacked on a narrow window). Each card says what the job does and whether it changes anything:
 - **Clean up in place**: find duplicates and shrink files where they are (the three steps below).
 - **Copy to a new location**: a project that makes a slimmed-down copy and keeps it in step.
-- **OneDrive / SharePoint check**: read only.
+- **OneDrive / SharePoint check**: read only, until you choose fixes and apply them.
 
-Below them, **Other tools**: *Continue the copy to …* (when a project was used before), *Undo a duplicate clean-up…*, *Open the reports folder* and *Check for updates*. The **⌂ Home** button at the top left comes back to the home page from anywhere except while a job is running, and the top bar shows which job you're in.
+Below them, **Other tools**: *Continue the copy to …* (when a project was used before), *Undo a clean-up or fix…* (a quarantine run or SharePoint fixes), *Open the reports folder* and *Check for updates*. The **⌂ Home** button at the top left comes back to the home page from anywhere except while a job is running, and the top bar shows which job you're in.
 
 Clean up in place has three steps, shown across the top:
 

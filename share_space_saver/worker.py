@@ -185,3 +185,27 @@ def sharepoint_check(root: str, opts: dict, q, cancel):
         res = None
     finally:
         q.put(("spdone", res))
+
+
+def sharepoint_fix(fixes: list, root: str, quarantine: str, q, cancel):
+    """Apply OneDrive / SharePoint fixes. Sends ('spfixdone', results, manifest)."""
+    import spfix
+    results, manifest = [], ""
+    try:
+        results, manifest = spfix.apply(fixes, root, quarantine, False, cancel,
+                                        lambda label, i, n, p: q.put(("progress", label, i, n, p)))
+    except Exception as e:  # noqa: BLE001
+        q.put(("error", f"Fixes failed: {type(e).__name__}: {e}"))
+    finally:
+        q.put(("spfixdone", results, manifest))
+
+
+def sharepoint_undo(manifest: str, q, cancel):
+    import spfix
+    try:
+        done, skipped, msgs = spfix.undo(manifest, lambda label, i, n, p: q.put(("progress", label, i, n, p)))
+        q.put(("restored", done, skipped, msgs))
+    except Exception as e:  # noqa: BLE001
+        q.put(("error", f"Undo failed: {type(e).__name__}: {e}"))
+    finally:
+        q.put(("restoredone",))
